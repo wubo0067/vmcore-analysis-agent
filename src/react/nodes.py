@@ -137,6 +137,141 @@ _MISSING_MODULE_MARKERS = (
 )
 
 
+# Phase 0a（案例记忆，默认 off 不触发）：`sys` 输出的 RELEASE:/VERSION: 行解析。
+# 仅用于旁路采集 kernel_release/kernel_major/distro_tag，不参与既有分析流程。
+_SYS_RELEASE_LINE_RE = re.compile(r"^\s*RELEASE:\s*(?P<release>\S+)", re.MULTILINE)
+_SYS_VERSION_LINE_RE = re.compile(r"^\s*VERSION:\s*(?P<version>.+)$", re.MULTILINE)
+_KERNEL_MAJOR_RE = re.compile(r"^(?P<major>\d+\.\d+)")
+# 发行版标签判定顺序：先查 RELEASE 字符串里的发行版后缀标记，查不到再查
+# VERSION 行的厂商字符串（如 Ubuntu/SUSE 不在 RELEASE 里带标记）。
+_DISTRO_RELEASE_MARKERS: tuple[tuple[str, str], ...] = (
+    (r"\.el9", "el9"),
+    (r"\.el8", "el8"),
+    (r"\.el7", "el7"),
+    (r"\.ky10", "ky10"),
+    (r"\.oe\d", "oe"),
+    (r"\.an\d", "an"),
+    (r"\.uos", "uos"),
+    (r"\.suse", "suse"),
+)
+_DISTRO_VERSION_MARKERS: tuple[tuple[str, str], ...] = (
+    (r"ubuntu", "ubuntu"),
+    (r"suse", "suse"),
+)
+
+
+def _parse_sys_release_info(
+    sys_output: str,
+) -> tuple[Optional[str], Optional[str], str]:
+    """从 crash `sys` 输出解析 (kernel_release, kernel_major, distro_tag)。
+
+    最佳努力解析：任何一步失败都返回 (None, None, "unknown")，不抛异常、
+    不影响既有流程（调用方仅在 case_memory_mode 旁路采集时使用本函数结果）。
+    """
+    text = str(sys_output or "")
+    release_match = _SYS_RELEASE_LINE_RE.search(text)
+    kernel_release = release_match.group("release") if release_match else None
+
+    kernel_major = None
+    if kernel_release:
+        major_match = _KERNEL_MAJOR_RE.match(kernel_release)
+        if major_match:
+            kernel_major = major_match.group("major")
+
+    distro_tag = "unknown"
+    if kernel_release:
+        for pattern, tag in _DISTRO_RELEASE_MARKERS:
+            if re.search(pattern, kernel_release, re.IGNORECASE):
+                distro_tag = tag
+                break
+    if distro_tag == "unknown":
+        version_match = _SYS_VERSION_LINE_RE.search(text)
+        version_text = version_match.group("version") if version_match else ""
+        for pattern, tag in _DISTRO_VERSION_MARKERS:
+            if re.search(pattern, version_text, re.IGNORECASE):
+                distro_tag = tag
+                break
+        else:
+            if kernel_release and not re.search(r"\.el\d|\.ky10|\.oe\d|\.an\d|\.uos", kernel_release, re.IGNORECASE):
+                # 没有任何已知发行版后缀标记时，视为上游/未定制内核。
+                distro_tag = "upstream"
+
+    return kernel_release, kernel_major, distro_tag
+
+
+# crash `mod -t` 输出的模块行：末列的 taint 标记列包含 O/E/P/F 中任一字符
+# 时视为第三方/污染标记模块。本解析为最佳努力实现，未经真机 `mod -t`
+# 输出样本校验，建议落地后用真实 vmcore 核实列对齐是否正确。
+# [修复：代码评审 P0-3，依据真实项目 reports/ 目录下的历史 crash 会话输出]
+# 真实 `crash> mod -t` 输出只有两列、无地址列、无方括号：
+#   NAME            TAINTS
+#   knem            OE
+#   nvidia_peermem  POE
+# （见 reports/127.0.0.1-2025-10-27-22-27-24.md 第 940-945 行）
+_MODULE_TAINT_ROW_RE = re.compile(
+    r"^\s*(?P<name>[A-Za-z_][A-Za-z0-9_-]*)\s+(?P<taint>[A-Z]+)\s*$"
+)
+# 兼容可能存在的带方括号/地址列变体（未见于现有真机样本，保留向后兼容）。
+_MODULE_TAINT_ROW_RE_BRACKETED = re.compile(
+    r"^\s*(?:[0-9a-fA-F]{8,}\s+)?(?P<name>[A-Za-z_][A-Za-z0-9_-]*)\s+.*?\[(?P<taint>[A-Z]*)\]\s*$"
+)
+# 表头行需要显式排除，否则 "NAME"/"TAINTS" 会被误当作模块名/taint 值。
+_MODULE_TAINT_HEADER_RE = re.compile(r"^\s*NAME\s+TAINTS\s*$")
+
+# dmesg `Modules linked in:` 回退解析：模块名后紧跟可选的 "(TAINT)" 标记，
+# 空格分隔，续行前缀空白但不重复 "Modules linked in:"（见
+# reports/Case_04402897.md 第 205-206 行的真实多行样例）。
+# re.M 必需：真实 dmesg 文本里 "Modules linked in:" 行后面往往还有大量其余
+# 内容（非文本末尾），没有 re.M 时 "$" 要求匹配到字符串绝对末尾，"." 又不
+# 跨行，导致该行不在文本最后一行时永远匹配不上——已用真实多行样本验证过
+# 这个问题，修正后才能命中。
+_MODULES_LINKED_IN_START_RE = re.compile(r"Modules linked in:\s*(?P<rest>.*)$", re.M)
+_MODULE_TOKEN_WITH_TAINT_RE = re.compile(
+    r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)\((?P<taint>[A-Z+-]+)\)"
+)
+
+
+def _parse_oot_modules(output: str) -> list[str]:
+    """从 crash `mod -t` 输出中提取标有 O/E/P/F 标记的第三方模块名。
+
+    `mod -t` 本身不可用/输出为空时，调用方应改用
+    `_parse_oot_modules_from_modules_linked_in` 对 Step 0 dmesg 文本回退解析。
+    """
+    names: set[str] = set()
+    for line in str(output or "").splitlines():
+        if _MODULE_TAINT_HEADER_RE.match(line):
+            continue
+        match = _MODULE_TAINT_ROW_RE.match(line) or _MODULE_TAINT_ROW_RE_BRACKETED.match(
+            line
+        )
+        if match is not None and any(c in match.group("taint") for c in "OEPF"):
+            names.add(match.group("name"))
+    return sorted(names)
+
+
+def _parse_oot_modules_from_modules_linked_in(dmesg_text: str) -> list[str]:
+    """`mod -t` 不可用/为空时的回退：解析 dmesg `Modules linked in:` 行。
+
+    格式形如 ``modname(OE)``；没有 taint 标记括号的模块名（内建/无 OOT 标记）
+    不计入返回结果——这与 `mod -t` 只报告带标记模块的语义一致。续行前缀
+    时间戳 + 空白，不重复 "Modules linked in:"，用 token 级正则扫描即可
+    覆盖，不需要显式识别续行边界。
+    """
+    text = str(dmesg_text or "")
+    start_match = _MODULES_LINKED_IN_START_RE.search(text)
+    if start_match is None:
+        return []
+    # 从起始行开始，向后再扫描若干行（最佳努力：模块列表续行通常紧随其后，
+    # 没有固定的终止标记，这里取后续 10 行作为扫描窗口）。
+    start_index = text[: start_match.start()].count("\n")
+    lines = text.splitlines()
+    window = "\n".join(lines[start_index : start_index + 10])
+    names = {
+        m.group("name")
+        for m in _MODULE_TOKEN_WITH_TAINT_RE.finditer(window)
+        if any(c in m.group("taint") for c in "OEPF")
+    }
+    return sorted(names)
 def _parse_module_names(output: str) -> list[str]:
     """从 crash `mod` 输出中提取已加载模块名（首列地址 + 次列名字）。"""
 
@@ -618,7 +753,9 @@ async def dispatch_crash_commands(
     return await dispatch_mcp_requests(requests, state)
 
 
-async def collect_crash_init_data(state: AgentState) -> dict:
+async def collect_crash_init_data(
+    state: AgentState, *, case_memory_mode: str = "off"
+) -> dict:
     """
     执行默认 crash 命令集合并汇总输出为 ToolMessage。
 
@@ -634,6 +771,10 @@ async def collect_crash_init_data(state: AgentState) -> dict:
 
     Args:
         state: AgentState，包含 vmcore_path 和 vmlinux_path
+        case_memory_mode: [修复：代码评审 P0-4] graph.py 通过
+            partial(collect_crash_init_data, case_memory_mode=...) 注入的
+            参数值；`state.get("case_memory_mode")` 优先于此参数（允许
+            initial_state 显式设置时覆盖图级默认值），两者都缺省时为 "off"。
 
     Returns:
         dict: 包含 messages、error 和 step_count 的状态更新
@@ -647,6 +788,17 @@ async def collect_crash_init_data(state: AgentState) -> dict:
     found_panic_task = False
     # 已加载模块名：用于给"引用模块私有类型但漏写 mod -s"的脚本自动补前导。
     loaded_modules: List[str] = []
+    # Phase 0a 旁路字段：默认不触发既有流程，仅在 case_memory_mode != "off" 时
+    # 从 `sys` 输出解析，以及条件性旁路调用 `mod -t`。
+    kernel_release: Optional[str] = None
+    kernel_major: Optional[str] = None
+    distro_tag: str = "unknown"
+    oot_modules_step0: List[str] = []
+    # [修复：代码评审 P0-4] state.get("case_memory_mode") 优先于函数参数，
+    # 两者都缺省时为 "off"；本函数内两处判断都复用这个统一计算结果。
+    effective_case_memory_mode = (
+        state.get("case_memory_mode") or case_memory_mode or "off"
+    )
 
     try:
         # 委托给 dispatch_crash_commands 处理工具加载和执行
@@ -667,6 +819,11 @@ async def collect_crash_init_data(state: AgentState) -> dict:
                     logger.info(
                         "Loaded %d kernel module names from 'mod'.",
                         len(loaded_modules),
+                    )
+
+                if cmd.strip() == "sys":
+                    kernel_release, kernel_major, distro_tag = (
+                        _parse_sys_release_info(output)
                     )
 
                 if cmd.startswith("bt") and not found_panic_task:
@@ -693,6 +850,22 @@ async def collect_crash_init_data(state: AgentState) -> dict:
             )
         else:
             logger.warning("No tools were executed (all commands failed to match).")
+
+        # Phase 0a 条件旁路：仅在案例记忆模式开启时才多发一条 `mod -t`，
+        # "off"（默认）完全跳过，不产生额外 crash 调用、不影响 crash_output_parts。
+        if effective_case_memory_mode in ("shadow", "inject"):
+            try:
+                oot_matched = await dispatch_crash_commands(["mod -t"], state)
+                for oot_cmd, oot_output in oot_matched:
+                    if isinstance(oot_output, Exception):
+                        logger.warning(
+                            "Case-memory bypass '%s' failed: %s", oot_cmd, oot_output
+                        )
+                        continue
+                    oot_modules_step0 = _parse_oot_modules(oot_output)
+            except Exception as oot_exc:
+                # fail-open：旁路采集失败绝不影响主流程，仅记录日志。
+                logger.warning("Case-memory 'mod -t' bypass failed: %s", oot_exc)
 
     except Exception as exc:
         # 严重错误：返回错误状态
@@ -795,6 +968,18 @@ async def collect_crash_init_data(state: AgentState) -> dict:
                 logger.info(
                     f"Extracted vmcore-dmesg content around CPU:{cpu} PID:{pid} Comm:{command}. dmesg_output: {dmesg_output}"
                 )
+                # [修复：代码评审 P0-3] `mod -t` 旁路未命中任何带标记模块时
+                # （命令失败、工具不可用、或该内核版本的 `mod -t` 输出格式
+                # 与解析器假设不符），回退到 Step 0 dmesg 的
+                # `Modules linked in:` 行解析，避免 oot_modules_step0 在
+                # 这些情况下静默保持为空列表。
+                if (
+                    effective_case_memory_mode in ("shadow", "inject")
+                    and not oot_modules_step0
+                ):
+                    oot_modules_step0 = _parse_oot_modules_from_modules_linked_in(
+                        dmesg_output
+                    )
             else:
                 logger.warning(
                     f"No matching line found in vmcore-dmesg for CPU:{cpu} PID:{pid} Comm:{command}."
@@ -825,6 +1010,13 @@ async def collect_crash_init_data(state: AgentState) -> dict:
         "step_count": 0,
         "tool_call_count": 0,
         "loaded_modules": loaded_modules,
+        # Phase 0a 旁路字段：off 模式下 kernel_release/kernel_major 为 None、
+        # distro_tag 为 "unknown"、oot_modules_step0 为空列表，均是本函数默认初始值，
+        # 对 state 的写入与 off 模式下历史行为逐字节一致（T3 基线对比覆盖此点）。
+        "kernel_release": kernel_release,
+        "kernel_major": kernel_major,
+        "distro_tag": distro_tag,
+        "oot_modules_step0": oot_modules_step0,
     }
 
 
@@ -1260,6 +1452,21 @@ async def call_crash_tool(state: AgentState) -> dict:
             "step_count": 0,
             "tool_call_count": 1,
             "error": {"message": str(exc), "node": crash_tool_node, "is_error": True},
+            # Phase 0a：异常早退分支也要全量留痕，供 .audit.json 导出与未来离线
+            # 蒸馏消费；不触碰 messages/evidence_facts/managed_gates。
+            "step_trace": [
+                {
+                    "step_index": int(state.get("step_count", 0)),
+                    "commands": [],
+                    "action_status": "error",
+                    "rejected_count": 0,
+                    "tool_error_count": 0,
+                    # 异常早退没有任何已知证据增量；[修复：代码评审发现此字段
+                    # 原先遗漏，Phase 1 蒸馏器依赖它筛选推进门控的关键步]。
+                    "evidence_delta": [],
+                    "error": str(exc),
+                }
+            ],
         }
 
     logger.info(f"Generated {len(tool_messages)} tool messages.")
@@ -1387,5 +1594,23 @@ async def call_crash_tool(state: AgentState) -> dict:
         ),
         "crash_path_struct_offsets": crash_path_struct_offsets,
         "struct_layout_cache": struct_layout_cache,
+        # Phase 0a：全量结构化轨迹留痕，覆盖正常路径的 5 个 action_status 分支
+        # （duplicate/tool_error/executed/rejected/no_progress）；不参与门控判定、
+        # 不改写 messages/evidence_facts，仅供 .audit.json 导出与未来离线蒸馏消费。
+        "step_trace": [
+            {
+                "step_index": step_index,
+                "commands": [c["display"] for c in commands_to_run],
+                "action_status": action_status,
+                "rejected_count": rejected_count,
+                "tool_error_count": tool_error_count,
+                # [修复：代码评审发现此字段原先遗漏] evidence_delta 本步新增的
+                # 证据事实列表，与下方 "evidence_delta" state 更新值一致，供
+                # Phase 1 蒸馏器用 set(step["evidence_delta"]) & E_gate 筛选
+                # 推进门控的关键步。
+                "evidence_delta": list(evidence_delta),
+                "error": None,
+            }
+        ],
         "error": None,
     }

@@ -9,6 +9,7 @@
 """
 
 import json
+import re
 from datetime import datetime
 from typing import Any, List, Optional
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage, SystemMessage
@@ -748,7 +749,120 @@ def generate_gate_audit_report(state: AgentState) -> str:
                 lines.append(f"  - LLM requested evidence: {requested_evidence}")
         lines.append("")
 
+    # [Phase 0b] 案例记忆 Shadow 检索命中摘要。case_memory_mode == "off" 时
+    # state 里从未写入 shadow_case_hits，此处为空列表直接跳过——保证 off
+    # 模式下本函数输出与改造前逐字节一致（T3 基线对比覆盖此点）。
+    shadow_hits = state.get("shadow_case_hits") or []
+    if shadow_hits:
+        lines.append("## 案例记忆 Shadow 检索（仅留痕，不参与门控判定）")
+        lines.append("")
+        for turn_index, hit_entry in enumerate(shadow_hits):
+            hints = hit_entry.get("hints") or []
+            cross_top1 = hit_entry.get("cross_signature_top1")
+            lines.append(f"- 第 {turn_index + 1} 次检索：命中 {len(hints)} 个案例")
+            for hint in hints:
+                lines.append(
+                    f"  - `{hint.get('case_id')}`（pattern_id={hint.get('pattern_id')}, "
+                    f"score={hint.get('score'):.3f}）"
+                )
+            if cross_top1:
+                lines.append(
+                    "  - 跨签名对照 Top-1（无 signature_family 过滤）："
+                    f"`{cross_top1.get('case_id')}` "
+                    f"(signature_family={cross_top1.get('signature_family')}, "
+                    f"score={cross_top1.get('score'):.3f})"
+                )
+        lines.append("")
+
     return "\n".join(lines)
+
+
+# Phase 0a（案例记忆）：与 .audit.md 同等敏感度的脱敏规则，覆盖 Windows 盘符路径、
+# 常见 POSIX 用户目录绝对路径与本机主机名。最佳努力实现，不保证覆盖所有路径形态。
+_WINDOWS_PATH_RE = re.compile(r"[A-Za-z]:[\\/][^\s\"'<>]+")
+_POSIX_HOME_PATH_RE = re.compile(r"/(?:home|root|Users|mnt|data|opt)/[^\s\"'<>]+")
+
+
+def _redact_sensitive_text(value: Any) -> Any:
+    """对字符串中的本地路径与主机名做最佳努力脱敏；非字符串原样返回。"""
+    if not isinstance(value, str):
+        return value
+    text = _WINDOWS_PATH_RE.sub("<path>", value)
+    text = _POSIX_HOME_PATH_RE.sub("<path>", text)
+    try:
+        import socket
+
+        hostname = socket.gethostname()
+        if hostname:
+            text = text.replace(hostname, "<host>")
+    except Exception:
+        pass
+    return text
+
+
+def generate_gate_audit_json(state: AgentState) -> dict[str, Any]:
+    """生成脱敏版结构化审计数据（.audit.json），供 Phase 1 离线蒸馏消费。
+
+    与 generate_gate_audit_report（.audit.md）并列存在、互不替代：后者是面向
+    人工阅读的 Markdown，本函数输出结构化 JSON-ready dict，且在写入时对
+    step_trace 的 commands/error 字段执行脱敏（替换本地路径、Windows 盘符
+    路径与主机名），避免案例记忆后续蒸馏流程直接引用明文客户环境信息。
+
+    Args:
+        state: AgentState
+
+    Returns:
+        dict: 可直接 json.dumps 的结构化审计数据；无 gate 记录也会返回骨架
+        （schema_version/generated_at/step_trace 等），不像 generate_gate_audit_report
+        那样在无记录时返回空字符串——.audit.json 面向程序消费，骨架更安全。
+    """
+    gates = state.get("managed_gates") or {}
+    history = state.get("gate_transition_history") or []
+    raw_step_trace = state.get("step_trace") or []
+    citation_status, citation_count = source_citation_status(state)
+
+    sanitized_step_trace: List[dict[str, Any]] = []
+    for entry in raw_step_trace:
+        if not isinstance(entry, dict):
+            continue
+        sanitized_entry = dict(entry)
+        commands = sanitized_entry.get("commands")
+        if isinstance(commands, list):
+            sanitized_entry["commands"] = [
+                _redact_sensitive_text(cmd) for cmd in commands
+            ]
+        if "error" in sanitized_entry:
+            sanitized_entry["error"] = _redact_sensitive_text(sanitized_entry["error"])
+        sanitized_step_trace.append(sanitized_entry)
+
+    gates_serialized: dict[str, Any] = {}
+    for gate_name, raw_gate in gates.items():
+        gates_serialized[gate_name] = {
+            "status": _gate_field(raw_gate, "status", "unknown"),
+            "closure_basis": _gate_field(raw_gate, "closure_basis", None),
+            "evidence": _redact_sensitive_text(_gate_field(raw_gate, "evidence", None)),
+        }
+
+    return {
+        "schema_version": "audit_v1",
+        "generated_at": datetime.now().isoformat(),
+        "current_signature_class": state.get("current_signature_class"),
+        "current_root_cause_class": state.get("current_root_cause_class"),
+        "source_citation": {"status": citation_status, "ref_count": citation_count},
+        "gates": gates_serialized,
+        "gate_transition_history": history,
+        "step_trace": sanitized_step_trace,
+        # [Phase 0b] 案例记忆 Shadow 检索留痕：绝不参与门控判定，仅供人工
+        # 审阅与未来 Phase 1 离线蒸馏消费。case_memory_mode == "off" 时
+        # shadow_case_hits 始终为空列表（llm_node._case_memory_updates 在
+        # off 模式下不写入该字段，此处用 state.get(..., []) 兜底）。
+        "case_memory": {
+            "case_store_version": state.get("case_store_version"),
+            "stale_case_count": state.get("stale_case_count", 0),
+            "case_retrieval_errors": state.get("case_retrieval_errors", 0),
+            "shadow_case_hits": state.get("shadow_case_hits") or [],
+        },
+    }
 
 
 def extract_final_diagnosis(state: AgentState) -> str:

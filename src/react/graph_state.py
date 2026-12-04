@@ -60,6 +60,44 @@ class AgentState(MessagesState):
     # 为 "zh" 时在系统提示词中注入中文输出规则，使报告正文为简体中文。
     report_language: str
 
+    # 案例记忆运行模式（Phase 0a 起）："off"（默认，完全关闭且跳过 mod -t 旁路）/
+    # "shadow"（仅记录命中与指纹语料，不改提示词）/ "inject"（Phase 2 达标后开启在线注入）。
+    # 由 create_agent_graph 的 case_memory_mode 参数注入，state 内覆盖语义，不随步数累加。
+    case_memory_mode: str
+    # 完整内核版本串（从 Step 0 `sys` 输出的 RELEASE: 行解析），用于案例指纹的
+    # exception_rip_offset 精确加分判定；解析失败时为 None，不影响既有流程。
+    kernel_release: Optional[str]
+    # 内核主次版本号（如 "4.18"、"5.14"），从 kernel_release 派生。
+    kernel_major: Optional[str]
+    # 发行版标签（el7/el8/el9/ky10/oe/an/uos/ubuntu/suse/upstream/unknown），
+    # 从 `sys` 输出的 VERSION: 行判定（Ubuntu 另需 VERSION: 字符串特征识别）。
+    distro_tag: str
+    # case_memory_mode 为 "shadow"/"inject" 时，Step 0 旁路调用 `mod -t` 解析出的
+    # 标有 O/E/P/F 标记的第三方模块名列表；"off" 模式下此旁路调用完全跳过，字段为空。
+    oot_modules_step0: list[str]
+    # 全量结构化执行轨迹（Phase 0a 起）：call_crash_tool 每次调用（含正常 5 分支与
+    # except Exception 早退分支）都会追加一条记录，供 generate_gate_audit_json 导出
+    # 并供未来 Phase 1 离线蒸馏消费；不参与门控判定、不影响既有 messages/evidence_facts。
+    step_trace: Annotated[list[dict[str, object]], add]
+
+    # [Phase 0b] 内存只读 Shadow 检索命中记录（append-only）：每轮调用（当
+    # case_memory_mode in {"shadow", "inject"} 时）追加一条，含
+    # query_fingerprint 摘要、命中的 CaseHint 列表（可能为空）、逐维分与
+    # cross_signature_top1。绝不参与 _GATE_COMPLETION_CRITERIA、
+    # evidence_delta 或 replan_required 判定（doc 四条工程红线第 2 条）。
+    shadow_case_hits: Annotated[list[dict[str, object]], add]
+    # [Phase 0b] InMemoryCaseStore.from_directory 返回的索引指纹，供
+    # .audit.json/.audit.md 留痕展示当前使用的案例库版本。
+    case_store_version: Optional[str]
+    # [Phase 0b] 案例库加载/检索过程中的 fail-open 累计错误计数（append 语义
+    # 由 nodes/llm_node 侧用 state.get(...) + 1 的方式覆盖写回，不是
+    # Annotated add，因为该计数在一次 run 内由检索器单次返回、无需跨节点累加）。
+    case_retrieval_errors: int
+    # [Phase 0b] 案例库加载时命中的 stale fingerprint_version 案例数量，
+    # 直接来自 InMemoryCaseStore.stale_case_count，用于 CI 门禁
+    # `stale_case_count == 0` 校验。
+    stale_case_count: int
+
     # 当前图执行的累计 LLM 推理轮数（仅在 llm_analysis_node 递增，与提示词阶段阈值对齐）。
     step_count: Annotated[int, add]
     # 当前图执行的累计工具调用次数（仅在 call_crash_tool 递增）。
