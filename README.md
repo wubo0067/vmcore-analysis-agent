@@ -20,6 +20,7 @@ Key capabilities:
 - Bounds gate evidence by category with pinned critical target addresses and slims historical message payloads, curbing token and memory bloat during long-running analyses.
 - Runs `crash` via a persistent PTY session pool engine owned by a cross-process shared daemon (`daemon` mode), eliminating per-step cold starts, deduplicating `mod -s` module loads, recovering timed-out commands via SIGINT, and supporting multi-client concurrency with global LRU/TTL memory bounds.
 - Ships a deterministic lock/hang analyzer: it decodes mutex/rwsem owner pointers, builds a Wait-For Graph to detect deadlock cycles and root blockers, and aggregates per-CPU spinlock contention, softirq/watchdog, and RCU stall state without flooding context with raw `bt -a` output.
+- Shadow-retrieves similar historical cases from a local case store (`src/case_memory/`) and records the match quality for observability; disabled by default and, when enabled, never changes the prompt sent to the model (see "Case memory (shadow mode)" below).
 - Provides synchronous and SSE streaming APIs; a separate Gate audit file can accompany the report.
 
 ## How it works
@@ -151,6 +152,9 @@ CRASH_MCP_MAX_CONCURRENCY=8
 | `CRASH_STARTUP_TIMEOUT_SEC` | No | Cold-start timeout in seconds for initial symbol loading; defaults to `120` |
 | `CRASH_MCP_MAX_CONCURRENCY` | No | Per-event-loop concurrency limit in `crash` MCP server (`asyncio.to_thread`); defaults to `8` (tune down in `daemon` mode to align with `CRASH_POOL_MAX_SESSIONS`) |
 | `CRASH_MCP_TRANSPORT` / `CRASH_MCP_URL` | No | Optional persistent HTTP MCP server/client mode (`streamable-http`); defaults to `stdio` when unset |
+| `VMCORE_CASE_MEMORY_MODE` | No | Case memory shadow retrieval: `off` (default, zero cost), `shadow` (retrieve and record `shadow_case_hits` for observability only, never injected into the prompt), or `inject` (reserved for a future phase); any unrecognized value falls back to `off` |
+| `VMCORE_CASE_STORE_DIR` | No | Directory the case store is loaded from at startup; defaults to `cases`, resolved relative to the process working directory (i.e. the repository root when started from there) |
+| `VMCORE_CASE_HMAC_SALT` | No | Salt used to HMAC out-of-tree module names before matching. If unset, the OOT-module scoring dimension is silently skipped and the skip is counted in `case_retrieval_errors` (fail-open; does not block the rest of case memory) |
 
 The length-failure circuit breaker is configurable: `REASONING_LENGTH_FAILURE_THRESHOLD` (default `2`; `0` disables it), `REASONING_DEGRADED_MAX_OUTPUT_TOKENS` (default `16000`), `REASONING_DEGRADED_REASONING_EFFORT` (default `low`) and `REASONING_DEGRADED_THINKING` (default `false`). Once the threshold is reached, later calls in the same run use the degraded budget, so an output rejected for length is not retried at full cost.
 
@@ -454,6 +458,16 @@ Conventions:
 - **Baseline change**: with `-O2`, instruction offsets and register allocation differ from earlier builds. Reports in `reports/` produced with the old `.ko` files cannot be compared directly; regenerate the vmcores.
 - **Triggering a panic**: soft lockup needs `kernel.softlockup_panic=1`, hard lockup needs `kernel.nmi_watchdog=1` and `kernel.hardlockup_panic=1`, RCU stall needs `kernel.panic_on_rcu_stall=1`, and kdump must be working. See each directory's README for details.
 
+## Case memory (shadow mode)
+
+[`src/case_memory/`](./src/case_memory/) is a self-contained package with zero reverse dependency on `src/react/*` — it imports nothing from the agent graph, and the graph only calls into it through a narrow entry surface (`InMemoryCaseStore.from_directory`, `retrieve_case_hints`). It implements the first phase of a longer-term case-memory roadmap: retrieving similar historical cases and recording the match quality for later analysis, without ever changing what the model sees.
+
+- **What it does today**: once the crash signature is classified, the agent builds a `CaseFingerprint` from the Step 0 context — RIP symbol/offset, primary stack frames, stall mode, dmesg signals, and out-of-tree module names (HMAC'd, and split into *implicated* vs. *loaded*) — and scores it against the cases loaded from [`cases/`](./cases/) under the current `signature_family`. Hits above the threshold are written to `shadow_case_hits` in the analysis state with a per-dimension score breakdown, purely for observability. **The prompt sent to the model is byte-identical whether this is enabled or not.**
+- **Enabling it**: set `VMCORE_CASE_MEMORY_MODE=shadow` in `.env` (default `off` skips all of this at zero cost). There is no model-visible behavior change in `shadow` mode besides the extra state field; it exists to validate retrieval quality before any future phase injects hints into the prompt.
+- **Case records**: the retrieval index only loads records with `status="approved"`, `verification_level` in `{"confirmed_by_fix", "expert_reviewed"}`, and `origin="real"`; everything else is skipped. A malformed case file is skipped individually (fail-open) rather than aborting the whole load.
+- **Privacy**: out-of-tree module names are HMAC'd (`compute_module_hmac`) before being used for matching; Windows/POSIX home paths and the local hostname are redacted from `step_trace` before it reaches `.audit.json`.
+- Core files: `schema.py` (fingerprint/case/hint Pydantic models, the signature-to-family map, naming regexes), `store.py` (`InMemoryCaseStore`, content-hashed `case_store_version`), `retriever.py` (stopword-filtered frame extraction, stall-mode/dmesg-signal regexes, the weighted scoring functions).
+
 ## Project layout
 
 ```text
@@ -467,10 +481,12 @@ vmcore-analysis-agent/            # Repository root
 │   ├── llm/                  # Model initialization
 │   ├── react/                # Agent graph, prompts, state, evidence, reports
 │   ├── mcp_tools/            # MCP tools
+│   ├── case_memory/          # Shadow case-memory retrieval (schema/store/retriever); zero dependency on react/*
 │   └── utils/                # Settings and logging
 ├── tests/                    # Tests
 ├── tools/                    # Operations and debug helper scripts
 ├── doc/                      # Flow diagrams and documentation
+├── cases/                    # Case memory seed data (only patterns.yaml so far; approved case JSON files go in cases/store/)
 ├── simulate-crash/           # Crash reproduction scenarios (see the section above)
 │   ├── soft_lockup/          # soft/hard lockup: busy / spinlock / softirq / irqoff
 │   ├── rcu_stall/            # RCU stall

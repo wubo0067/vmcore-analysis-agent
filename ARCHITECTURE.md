@@ -473,6 +473,40 @@ dict 入参（即模型使用 `parameters` 的写法）按工具分别映射到 
 
 `tests/test_lock_hang_analyzer.py` 通过注入假 runner 覆盖端到端流程（AB-BA 环、CPU 聚合、idle+硬件中断、硬中断兜底建议等），不依赖真实 vmcore；`tests/test_lock_hang_client.py` 覆盖 `build_tool_payload` 与 **FastMCP server 的工具注册**，前者使 analyzer 测试不必导入 `langchain_mcp_adapters`，后者守住"参数先后顺序导致 server 一个工具都注册不上"这类只在建 pydantic 模型时暴露的问题。
 
+## 案例记忆（Case Memory，Shadow 模式）
+
+`src/case_memory/` 是一个与 `src/react/*` 零反向依赖的独立包：它不导入 react 下任何模块，react 侧只通过 `InMemoryCaseStore.from_directory`（`main.py` 启动时加载）与 `retrieve_case_hints`（`llm_node.py` 调用）两个窄入口与它交互。它实现的是 Phase 0a/0b：检索相似历史案例并记录匹配质量供后续分析，当前阶段**绝不改变发给模型的提示词**（`BuildAnalysisSystemPromptByteIdenticalTests` 断言 off/shadow 两种模式下 `build_analysis_system_prompt()` 输出逐字节相同）。
+
+```
+schema.py     独立镶嵌 CrashSignatureClass 21 项枚举只读副本（不从 react/schema.py 导入）；
+              signature_class → signature_family 映射（V9.1 口径）；root_cause_id/pattern_id/incident_id 正则；
+              祈使词检查 _check_not_imperative；compute_module_hmac（盐缺失 fail-fast）；
+              CaseFingerprint / CandidateCheck / CaseRecord / CaseHint 四个 Pydantic 模型
+store.py      InMemoryCaseStore.from_directory：只把 status=approved + verification_level in
+              (confirmed_by_fix, expert_reviewed) + origin=real 的记录载入生产索引；单条记录
+              解析失败 fail-open（计入 ERROR，不中止整体加载）；_compute_case_store_version 对
+              每条案例的规范化 JSON（显式排除 created_at）排序拼接做 sha256 取前 16 位
+retriever.py  统一停用词表 UNIFIED_STOPWORDS（含 GCC .cold/.isra.N/.part.N 后缀）；
+              extract_primary_frames_single / _multi_task 做调用栈清洗与多任务聚合；
+              stall_modes / dmesg_signals 封闭正则词表；score_oops_memory_fault_breakdown /
+              score_hang_stall_breakdown 按 signature_family 分别加权打分并给出逐维度明细；
+              retrieve_case_hints 统一入口：按 signature_family 硬过滤 + 打分 + 阈值(0.45) +
+              Top-2 去重，并记录无过滤对照检索 cross_signature_top1
+```
+
+react 侧接入四处：
+
+| 文件 | 改动 |
+|---|---|
+| `graph_state.py` | 新增 `case_memory_mode`、`shadow_case_hits`（`Annotated[list[dict], add]`）、`case_store_version`、`case_retrieval_errors`（覆盖语义）、`stale_case_count` 等字段 |
+| `graph.py` | `create_agent_graph(case_retriever=None, case_memory_mode="off")`；通过 `partial` 把两者注入 `collect_crash_init_data_node` 与 `llm_analysis_node` |
+| `llm_node.py` | `call_llm_analysis` 拆成 `_call_llm_analysis_core`（原逻辑零感知）+ 薄外层包装；`_build_query_fingerprint_from_state` 从 Step 0 文本按真实 `crash` 输出格式（`[exception RIP: sym+N]`、`#N [addr] sym at addr` 帧、`modname: TAINTS` 两列 `mod -t`）构建指纹，OOT 模块按 `[modname]` 是否出现在文本中拆分为 `implicated_oot_modules` / `loaded_oot_modules` 两组分别做 HMAC；同签名防抖；`case_retrieval_errors` 只在本次运行首轮（`state.get(...) is None`）用 store 常量起步，后续轮次只基于已有 state 值递增，避免每轮重复累加 |
+| `main.py` | `VMCORE_CASE_MEMORY_MODE` 环境变量（非法值回退 `off`）；启动时 fail-open 加载 `InMemoryCaseStore`；两处 `initial_state` 构造都注入 `case_memory_mode` |
+
+- **`off` 模式零成本**：`collect_crash_init_data` 不会旁路调用 `mod -t`，`_case_memory_updates` 直接跳过，不触碰 `messages`/`step_count`/`managed_gates`/`evidence_facts`。
+- **隐私**：OOT 模块名在参与匹配前先经 `compute_module_hmac` 摘要；`report_generator.generate_gate_audit_json`（`.audit.json`）对 `step_trace` 的 `commands`/`error` 字段做 Windows/POSIX 路径与本机主机名脱敏。
+- **测试**：`tests/test_case_memory.py`（T1 schema、T2 store、T4a 过滤、T4b 打分精确复现设计文档 0.558/0.453/0.485/0.510 四个典型值、T5 llm_node wrapper、T3 逐字节断言）。
+
 ## 报告（`report_generator.py`）
 
 - `generate_markdown_report`：面向读者的最终报告（含验证状态摘要、`ALLOCATED` 语义说明）
@@ -506,6 +540,10 @@ dict 入参（即模型使用 `parameters` 的写法）按工具分别映射到 
 | 改 `crash` MCP 并发上限或 HTTP 传输模式 | `crash/server.py`（`_get_concurrency_semaphore`）与 `crash/client.py`（`_build_mcp_server_config`） |
 | 改 `lock_hang` 工具参数或描述 | `lock_hang/server.py` 的 `@tool` 签名与 `Annotated[..., Field(description=...)]` |
 | 改锁/挂死分析器的优先调用引导 | `layer0_system.py` 3.7a（每轮）、`playbooks.py` 的 `hung_task` / `_LOCKUP_PLAYBOOK` / `rcu_stall`（签名后）、`sop_fragments.py` 的 `lock_hang_fast_path` + `prompt_builder._LOCK_HANG_SIGNAL_TOKENS` / `_select_sop_fragments`（首轮兜底）；见 `INTEGRATION.md` |
+| 改案例记忆的指纹构建/打分/过滤 | `src/case_memory/retriever.py`（`retrieve_case_hints` 及 `score_*_breakdown`）；入口调用在 `src/react/llm_node.py` 的 `_build_query_fingerprint_from_state` / `_case_memory_updates` |
+| 改案例记忆的签名→家族映射或命名正则 | `src/case_memory/schema.py`（`SIGNATURE_TO_FAMILY`、`_ROOT_CAUSE_ID_RE` 等），与 `cases/patterns.yaml` 的 `pattern_id` 保持一致 |
+| 改案例记忆的加载过滤条件或 `case_store_version` 计算 | `src/case_memory/store.py`（`InMemoryCaseStore.from_directory`、`_compute_case_store_version`） |
+| 开/关案例记忆 Shadow 检索 | `.env` 的 `VMCORE_CASE_MEMORY_MODE`（非法值回退 `off`）、`VMCORE_CASE_STORE_DIR`（案例目录，默认 `cases`）、`VMCORE_CASE_HMAC_SALT`（缺失时 OOT 模块维度静默失效并计入 `case_retrieval_errors`）；端到端透传见 `main.py` → `graph.py` → `llm_node.py` |
 
 注意：prompt 文本改动要检查 `tests/test_prompt_builder.py`、`test_convergence.py` 是否断言了相关字符串；门控改动跑 `tests/test_evidence.py`；`lock_hang` 改动跑 `tests/test_lock_hang_analyzer.py` 与 `tests/test_lock_hang_client.py`。
 
@@ -539,4 +577,7 @@ $mods = Get-ChildItem tests -Filter 'test_*.py' | ForEach-Object { 'tests.' + $_
 - **`parameters` 与 `arguments` 同时给出时 `arguments` 被忽略**（`output_parser.build_tool_calls`），不报错也不提示；模型两处都写时，后者里的选项会静默丢失。
 - **部分证据事实不带 PID**：`rcu_reader_nesting`、`rcu_blocked_node` 等事实没有标注属于哪个任务，门控规则原理上可能匹配到别的任务（如 waiter）的值。目前门控关闭用到的证据是对的，但审计时需要自己对照 PID。
 - **收尾豁免 B 只要求至少一条 `SOURCE_REF`**：补到一处就收尾，不保证模块源码和内核源码两处都引用到。
+- **案例记忆只实现到 Phase 0b（Shadow 模式）**：`shadow_case_hits` 只写入分析状态供观测，不会注入提示词、不影响分析结果；设计文档提出的 `scripts/eval_case_memory.py`（`matrix` 子命令，12×12 历史样本相似度矩阵）与真机 vmcore 端到端验证均尚未实现，属于已知待办。
+- **案例记忆的越权祈使词检测只查首词**（`src/case_memory/schema.py` 的 `_check_not_imperative`），可被改写语序绕过；因 Shadow 模式零渲染进提示词，当前阶段判定为非阻断项，留给未来注入阶段处理。
+- **`dmesg_signals` 封闭词表的具体标签内容是自行设计填补的**：设计文档只要求“封闭正则词表”，未规定具体标签名，`src/case_memory/retriever.py` 的 `_DMESG_SIGNAL_PATTERNS` 当前 10 项可按需迭代，不是对设计文档的偏离。
 - **`_classify_tool_output` 把非空输出默认归为 `ok`**，仅命中 `_HARD_FAILURE_MARKERS` 才算 `failed`。该关键词表是否覆盖 provider 的报错文本尚未核对；`tool_error` 的判定走的是 `TOOL_ERROR_PREFIXES`，与它相互独立。

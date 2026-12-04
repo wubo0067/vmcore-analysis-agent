@@ -19,6 +19,7 @@
 - 使用假设与验证门控跟踪证据；是否关闭门控由执行器根据工具输出判断，而非直接采信模型给出的状态。
 - 针对长时分析提供证据按类别截断、关键目标地址锁定与历史消息 Gate 载荷精简，有效控制 Token 消耗与上下文膨胀。
 - 内置确定性锁/挂死分析器：解码 mutex/rwsem owner 指针并构建 Wait-For Graph 检测死锁环与根阻塞任务，同时按 CPU 汇总自旋锁争抢、软中断/看门狗与 RCU stall 状态，避免 `bt -a` 原文撑爆上下文。
+- 从本地案例库（`src/case_memory/`）Shadow 检索类似历史案例并记录匹配质量仅作可观测性用途；默认关闭，启用时也不会改变发给模型的提示词（详见下文“案例记忆（Shadow 模式）”一节）。
 - 提供同步和 SSE 流式 API；报告正文之外可生成单独的 Gate 审计文件。
 - 支持基于 PTY 的常驻 `crash` 会话池引擎与跨进程共享守护进程（`daemon` 模式）：消除每步冷启动、`mod -s` 幂等缓存、超时 3 秒 `SIGINT` 自愈、严格全局 LRU/空闲 TTL 内存管控及多客户端并发访问。
 
@@ -151,6 +152,9 @@ CRASH_MCP_MAX_CONCURRENCY=8
 | `CRASH_STARTUP_TIMEOUT_SEC` | 否 | 大型 `vmcore` 首次冷启动加载符号超时时间（秒），默认 `120` |
 | `CRASH_MCP_MAX_CONCURRENCY` | 否 | `crash` MCP Server 单事件循环并发度（`asyncio.to_thread`），默认 `8`（`daemon` 模式下应配合池容量调小） |
 | `CRASH_MCP_TRANSPORT` / `CRASH_MCP_URL` | 否 | 可选常驻 HTTP MCP 服务端/客户端模式（`streamable-http`），未配置时保持默认 `stdio` |
+| `VMCORE_CASE_MEMORY_MODE` | 否 | 案例记忆 Shadow 检索模式：`off`（默认，零开销）、`shadow`（检索并记录 `shadow_case_hits`，仅用于可观测性，不注入提示词）或 `inject`（预留给未来阶段）；未知值回退为 `off` |
+| `VMCORE_CASE_STORE_DIR` | 否 | 服务启动时加载案例库的目录；默认 `cases`，相对进程工作目录解析（从仓库根目录启动时即仓库根目录） |
+| `VMCORE_CASE_HMAC_SALT` | 否 | 第三方模块名参与匹配前做 HMAC 用的盐值。未配置时，OOT 模块维度会静默跳过该项打分，并计入 `case_retrieval_errors`（fail-open，不影响案例记忆其余功能） |
 
 输出长度熔断可配置：`REASONING_LENGTH_FAILURE_THRESHOLD`（默认 `2`，设为 `0` 关闭）、`REASONING_DEGRADED_MAX_OUTPUT_TOKENS`（默认 `16000`）、`REASONING_DEGRADED_REASONING_EFFORT`（默认 `low`）、`REASONING_DEGRADED_THINKING`（默认 `false`）。达到阈值后，同一 run 的后续调用改用降级预算，避免因长度被拒的输出再次按全预算重试。
 
@@ -453,6 +457,16 @@ CRASH_MCP_TRANSPORT=streamable-http CRASH_MCP_HOST=127.0.0.1 CRASH_MCP_PORT=8766
 - **基线变化**：改为 `-O2` 后，指令偏移、寄存器分配都和旧版本不同。`reports/` 里用旧 `.ko` 生成的报告不能直接与新版本对比，需要重新生成 vmcore。
 - **触发 panic**：soft lockup 需要 `kernel.softlockup_panic=1`，hard lockup 需要 `kernel.nmi_watchdog=1` 和 `kernel.hardlockup_panic=1`，RCU stall 需要 `kernel.panic_on_rcu_stall=1`，并且 kdump 正常工作。详见各目录 README。
 
+## 案例记忆（Shadow 模式）
+
+[`src/case_memory/`](./src/case_memory/) 是一个与 `src/react/*` 零反向依赖的独立包：它不从 Agent 图导入任何内容，Agent 图仅通过少数入口函数（`InMemoryCaseStore.from_directory`、`retrieve_case_hints`）调用它。它实现的是更长期案例记忆路线图的第一阶段：检索类似历史案例并记录匹配质量供后续分析，但绝不会改变模型实际看到的提示词内容。
+
+- **目前做什么**：签名完成分类的那一轮，agent 会从 Step 0 上下文（RIP 符号/偏移、主要栈帧、stall 模式、dmesg 信号，以及按“涉事/常驻”拆分并做过 HMAC 的第三方模块名）构建一个 `CaseFingerprint`，在当前 `signature_family` 范围内与 [`cases/`](./cases/) 中加载的案例打分比较。超过阈值的命中会写入分析状态的 `shadow_case_hits`，附带逐维度打分明细——纯粹用于可观测性。**无论是否开启，发给模型的提示词都逐字节相同。**
+- **如何开启**：在 `.env` 中设置 `VMCORE_CASE_MEMORY_MODE=shadow`（默认 `off`，完全跳过、零开销）。`shadow` 模式下除多一个状态字段外没有任何用户可见的行为变化；它的作用是在未来阶段真正把提示注入 prompt 之前，先验证检索质量。
+- **案例记录**：检索索引只加载 `status="approved"`、`verification_level` 属于 `{"confirmed_by_fix", "expert_reviewed"}`、且 `origin="real"` 的记录，其余全部跳过。单个案例文件格式错误时只跳过该文件（fail-open），不会中止整体加载。
+- **隐私**：第三方模块名在参与匹配前会先做 HMAC（`compute_module_hmac`）；Windows/POSIX 家目录路径和本机主机名在写入 `.audit.json` 前会从 `step_trace` 中脱敏。
+- 核心文件：`schema.py`（指纹/案例/提示的 Pydantic 模型、签名→家族映射表、命名正则）、`store.py`（`InMemoryCaseStore`、按内容哈希的 `case_store_version`）、`retriever.py`（停用词过滤的帧提取、stall 模式/dmesg 信号正则、加权打分函数）。
+
 ## 项目结构
 
 ```text
@@ -466,6 +480,7 @@ vmcore-analysis-agent/            # 仓库根目录
 │   ├── llm/                  # 模型初始化
 │   ├── react/                # Agent 图、Prompt、状态、证据和报告
 │   ├── mcp_tools/            # MCP 工具
+│   ├── case_memory/          # Shadow 案例记忆检索（schema/store/retriever），与 react/* 零依赖
 │   └── utils/                # 设置与日志
 ├── tests/                    # 测试
 ├── tools/                    # 运维和调试辅助脚本
@@ -474,6 +489,7 @@ vmcore-analysis-agent/            # 仓库根目录
 │   ├── soft_lockup/          # soft/hard lockup：busy / spinlock / softirq / irqoff
 │   ├── rcu_stall/            # RCU stall
 │   └── dma_memory_corruption/  # DMA 越界写 / struct page 破坏
+├── cases/                    # 案例记忆种子数据（目前只有 patterns.yaml；已审核案例 JSON 放在 cases/store/ 下）
 ├── reports/                  # 报告输出目录
 ├── ARCHITECTURE.md           # 架构与核心逻辑（维护者读码地图）
 ├── INTEGRATION.md            # lock_hang 工具集成指南
