@@ -16,7 +16,7 @@ VMCore 分析 Agent 图构建模块
 """
 
 from functools import partial
-from typing import List
+from typing import List, Optional
 
 from langgraph.graph import START, StateGraph
 from langgraph.checkpoint.memory import InMemorySaver
@@ -35,7 +35,13 @@ from .llm_node import call_llm_analysis, structure_reasoning_content
 from .edges import should_continue, after_crash_tool
 
 
-def create_agent_graph(llm, tools_list: List):
+def create_agent_graph(
+    llm,
+    tools_list: List,
+    *,
+    case_retriever: Optional[object] = None,
+    case_memory_mode: str = "off",
+):
     """创建并编译 VMCore 分析 Agent 的 LangGraph 状态图。
 
     该函数负责完成以下工作：
@@ -58,6 +64,15 @@ def create_agent_graph(llm, tools_list: List):
         llm: 推理模型实例；主分析节点与结构化兜底节点共用该实例。
         tools_list: 当前可用的 MCP 工具列表；仅用于记录可用性，工具调用由
             build_tool_calls 从结构化 action 字段合成。
+        case_retriever: [Phase 0b] 案例记忆检索器（通常为
+            ``src.case_memory.store.InMemoryCaseStore`` 实例）；``None``（默认）
+            时案例记忆完全不生效，与历史行为逐字节一致。由调用方
+            （main.py/client）持有生命周期，本函数只透传引用。
+        case_memory_mode: [Phase 0b] 案例记忆运行模式："off"（默认，零旁路
+            调用、零提示词变化）/ "shadow"（仅记录命中与指纹语料，不改
+            提示词）/ "inject"（Phase 2 达标后开启在线注入，当前版本尚未
+            实现该分支的提示词渲染）。由 ``VMCORE_CASE_MEMORY_MODE`` 环境
+            变量或 ``--case-memory-mode`` CLI 参数注入（详见 doc 第 8 节）。
 
     Returns:
         编译完成的 LangGraph 可执行图对象。
@@ -86,7 +101,12 @@ def create_agent_graph(llm, tools_list: List):
     # 注册 LLM 分析节点：负责读取当前状态并决定下一步动作。
     builder.add_node(
         llm_analysis_node,
-        partial(call_llm_analysis, llm=llm),
+        partial(
+            call_llm_analysis,
+            llm=llm,
+            case_retriever=case_retriever,
+            case_memory_mode=case_memory_mode,
+        ),
     )
     logger.debug(f"Added node: {llm_analysis_node}")
 
@@ -102,7 +122,13 @@ def create_agent_graph(llm, tools_list: List):
     logger.debug(f"Added node: {structure_reasoning_node}")
 
     # 注册初始化节点：用于收集 vmcore 分析所需的基础上下文数据。
-    builder.add_node(collect_crash_init_data_node, collect_crash_init_data)
+    # [修复：代码评审 P0-4] 原先裸函数注册，case_memory_mode 从未透传给
+    # collect_crash_init_data，导致 shadow/inject 模式下 Step 0 的
+    # `mod -t` 旁路永远不会触发。
+    builder.add_node(
+        collect_crash_init_data_node,
+        partial(collect_crash_init_data, case_memory_mode=case_memory_mode),
+    )
     logger.debug(f"Added node: {collect_crash_init_data_node}")
 
     # 设置图的入口，从初始化数据收集节点开始执行。

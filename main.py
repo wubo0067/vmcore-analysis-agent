@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import os
 import uuid
 import json
 import asyncio
@@ -160,9 +161,48 @@ async def lifespan(app: FastAPI):
         logger.info(f"Loaded {len(app_state['mcp_tools'])} MCP tools successfully.")
 
     # 创建 agent 图（推理与结构化兜底共用同一个 LLM 实例）
+    # [修复：代码评审 P0-4 附带发现] 此前 case_memory_mode 完全没有从环境
+    # 读取、也没有传给 create_agent_graph，导致哪怕 graph.py/nodes.py 都
+    # 支持了这个参数，生产环境也无法触发 shadow/inject 模式——端到端链路
+    # 从未接通过。默认 "off"，与改造前行为完全一致，不强制要求案例记忆
+    # 相关的环境变量存在。
+    case_memory_mode = os.environ.get("VMCORE_CASE_MEMORY_MODE", "off").strip().lower()
+    if case_memory_mode not in ("off", "shadow", "inject"):
+        logger.warning(
+            "Unrecognized VMCORE_CASE_MEMORY_MODE=%r; falling back to 'off'.",
+            case_memory_mode,
+        )
+        case_memory_mode = "off"
+    app_state["case_memory_mode"] = case_memory_mode
+
+    # case_memory_mode != "off" 时才加载案例库到内存：本身就是 fail-open
+    # 设计（InMemoryCaseStore.from_directory 对缺失目录/损坏文件静默跳过），
+    # 加载失败也不应阻塞服务启动，这里额外包一层 try/except 兜底。
+    case_retriever = None
+    if case_memory_mode != "off":
+        try:
+            from src.case_memory.store import InMemoryCaseStore
+
+            cases_dir = os.environ.get("VMCORE_CASE_STORE_DIR", "cases")
+            case_retriever = InMemoryCaseStore.from_directory(cases_dir)
+            logger.info(
+                "Case memory store loaded: %d case(s), case_store_version=%s, "
+                "stale_case_count=%d, case_retrieval_errors=%d.",
+                len(case_retriever),
+                case_retriever.case_store_version,
+                case_retriever.stale_case_count,
+                case_retriever.case_retrieval_errors,
+            )
+        except Exception as exc:
+            logger.error("Failed to load case memory store: %s", exc, exc_info=True)
+            case_retriever = None
+    app_state["case_retriever"] = case_retriever
+
     app_state["agent_graph"] = create_agent_graph(
         app_state["reasoning_llm"],
         app_state["mcp_tools"] or [],
+        case_memory_mode=case_memory_mode,
+        case_retriever=case_retriever,
     )
     logger.info("Agent graph created successfully.")
 
@@ -293,6 +333,12 @@ async def analyze_vmcore(request: VmcoreAnalysisRequest):
             "current_partial_dump": None,
             "crash_path_struct_offsets": None,
             "struct_layout_cache": {},
+            # [修复：代码评审 P0-4] 若不显式写入，collect_crash_init_data
+            # 的 state.get("case_memory_mode") 读到 None，即便 graph.py 的
+            # partial 注入了图级默认值，initial_state 这边仍需带上同一个
+            # 值才能让 state 内判断保持一致（两处判断逻辑见
+            # nodes.py:effective_case_memory_mode 的优先级规则）。
+            "case_memory_mode": app_state.get("case_memory_mode", "off"),
             "error": None,
         }
 
@@ -432,6 +478,9 @@ async def analyze_vmcore_stream(request: VmcoreAnalysisRequest):
                 "current_partial_dump": None,
                 "crash_path_struct_offsets": None,
                 "struct_layout_cache": {},
+                # [修复：代码评审 P0-4] 与上面非流式端点同一处理，确保两个
+                # 入口的 initial_state 行为一致。
+                "case_memory_mode": app_state.get("case_memory_mode", "off"),
                 "error": None,
             }
 

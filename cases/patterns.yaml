@@ -1,0 +1,64 @@
+# patterns.yaml - 案例记忆受控词表
+#
+# 设计依据：doc/case_memory_design_v9.md 第 3.1 节（CaseRecord.pattern_id 命中此词表）
+# 与附录 A（第 7 节前现有 12 个独立 VMCore 样本实测基线）。
+#
+# 字段说明：
+#   pattern_id        : 受控小写 snake_case 标识符，全全局唯一。
+#   check_type        : CandidateCheck.check_type 允许的动作枚举之一（参见 schema.py）。
+#   subsystem         : 自由文本子系统标识（与附录 A 的"子系统"列对齐）。
+#   signature_family  : 必须是 schema.SIGNATURE_TO_FAMILY 的取值之一。
+#
+# 本文件是 Phase 0b 交付时的种子词表，随案例库积累逐步扩充，不要在没有对应真实
+# 案例的情况下提前添加条目。
+
+patterns:
+  - pattern_id: irq_show_interrupts_corrupt
+    check_type: lock_hang_analyzer
+    subsystem: irq
+    signature_family: oops_memory_fault
+    description: >-
+      show_interrupts/irqaction 链损坏，典型误判坑位为过早归因
+      mpt3sas stray DMA（附录 A 3/8 真实生产案例复现）。
+
+  - pattern_id: dma_memory_corruption
+    check_type: crash_command
+    subsystem: dma_memory_corruption_mod
+    signature_family: oops_memory_fault
+    description: >-
+      客户私有 OOT 模块模拟的 DMA 越界写导致内存损坏（simulate-crash/dma_memory_corruption）。
+
+  - pattern_id: rcu_stall_mod_demo
+    check_type: lock_hang_analyzer
+    subsystem: rcu_stall_mod
+    signature_family: hang_stall
+    description: >-
+      客户私有 OOT 模块模拟的 RCU stall（simulate-crash/rcu_stall）。
+
+  - pattern_id: vfs_dentry_invalid_access
+    check_type: read_source
+    subsystem: vfs/dentry
+    signature_family: oops_memory_fault
+    description: >-
+      VFS dentry 查找路径上的非法地址访问（__d_lookup 近邻）。
+
+  - pattern_id: scsi_mpt3sas_reply_queue
+    check_type: lock_hang_analyzer
+    subsystem: scsi/mpt3sas
+    signature_family: oops_memory_fault
+    description: >-
+      mpt3sas _base_process_reply_queue 近邻的非法地址访问。
+
+  - pattern_id: stack_protector_canary_trip
+    check_type: read_source
+    subsystem: mm/module
+    signature_family: stack_corruption
+    description: >-
+      __stack_chk_fail 触发；当前仅 Shadow 记录，未进入在线注入家族。
+
+  - pattern_id: sched_idle_text_corrupt
+    check_type: find_struct
+    subsystem: sched/idle
+    signature_family: oops_memory_fault
+    description: >-
+      cpu_idle_poll 近邻的代码段损坏（text corrupt）。

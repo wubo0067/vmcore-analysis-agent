@@ -5,9 +5,11 @@
 # Created: 2026-01-19
 
 import json
+import os
+import re
 import openai
 from dataclasses import replace
-from typing import Any, cast
+from typing import Any, Optional, cast
 from langchain_core.messages import AIMessage, SystemMessage, ToolMessage, HumanMessage
 from .graph_state import AgentState
 from .nodes import NO_PROGRESS_STREAK_LIMIT, llm_analysis_node, structure_reasoning_node
@@ -197,13 +199,17 @@ def _serialize_step_for_message(step: VMCoreAnalysisStep) -> str:
     return step.model_copy(update={"gates": slim_gates}).model_dump_json()
 
 
-async def call_llm_analysis(state: AgentState, llm) -> dict:
+async def _call_llm_analysis_core(state: AgentState, llm) -> dict:
     """
     调用 LLM 分析节点，根据收集到的 vmcore 信息进行智能分析。
 
     此节点接收前序节点收集的诊断信息，通过 LLM 进行分析并决定：
     1. 是否需要执行更多 crash 命令获取详细信息
     2. 是否已有足够信息给出诊断结论
+
+    [Phase 0b] 本函数是 `call_llm_analysis` 的核心实现，被其薄外层 wrapper
+    调用；本函数本身不感知案例记忆（case memory），不要直接把它注册为
+    LangGraph 节点。
 
     Args:
         state: AgentState，包含历史消息和上下文
@@ -648,6 +654,306 @@ async def call_llm_analysis(state: AgentState, llm) -> dict:
         **_exemption_flag_updates(state, issued_exemption),
         "error": None,
     }
+
+
+# ---------------------------------------------------------------------------
+# [Phase 0b] 案例记忆（case memory）薄外层 wrapper
+#
+# 下面这组函数全部是 call_llm_analysis 的外壳：_call_llm_analysis_core 完全
+# 不感知案例记忆，案例记忆的全部副作用（Shadow 检索、指纹构建、fail-open
+# 错误计数）都收敛在 _case_memory_updates 一个函数里，单一出口与核心推理
+# 结果合并。case_memory_mode == "off"（默认）或未传入 case_retriever 时，
+# _case_memory_updates 直接返回空字典——零旁路调用、零状态变化。
+#
+# 已知简化（供后续阶段/审阅者核实）：
+#   1. implicated_oot_modules 直接复用 Phase 0a 采集的 oot_modules_step0
+#      （已加载的带 taint 标记第三方模块），而非严格意义上"崩溃路径涉及"
+#      的模块集合——这是 Shadow 模式下的近似，真正的涉事判定需要结合
+#      crash_path_struct_offsets 等运行时证据，留待后续阶段精确化。
+#   2. exception_rip_offset 当前始终为 None（未实现偏移解析），因此
+#      doc 4.3 节 exception_rip 维度的 "+0.04 封顶 0.26" 加分分支在 Phase 0b
+#      阶段不会触发，只会拿到基础的 0.22。
+#   3. _extract_exception_rip_candidate 用简单正则在 Step 0 文本中查找
+#      "[exception RIP]" 标记或 "RIP: seg:symbol+0x.." 行，未经真实
+#      crash bt 输出样本校验，Phase 0b 交付前需要用真机样本核实格式。
+# ---------------------------------------------------------------------------
+
+# [修复：代码评审 P0-2，依据真实项目 reports/ 目录下历史 crash 会话输出
+# 核实] crash 工具真实输出是 "[exception RIP: show_interrupts+576]"——
+# 冒号在方括号内、紧跟 "RIP"，且偏移是十进制（不是 0x 十六进制）；旧正则
+# 要求 "]" 紧跟 "RIP" 之后、冒号在括号外，与真实格式完全不匹配。
+# "[exception RIP: unknown or invalid address]" 这类不可解析占位符会被
+# 正确地匹配不上（第二个捕获组此时为 None，调用方应保留 exception_rip=None）。
+_EXCEPTION_RIP_BRACKET_RE = re.compile(
+    r"\[exception RIP:\s*([A-Za-z_][A-Za-z0-9_.]*)(?:\+(\d+))?\]"
+)
+_EXCEPTION_RIP_LINE_RE = re.compile(r"RIP:\s*\S+:([A-Za-z_][A-Za-z0-9_]*)\+0x")
+
+
+def _initial_step0_text(state: AgentState) -> str:
+    """Step 0 HumanMessage 全文（独立实现，案例记忆零反向依赖 react，
+    不能复用 prompt_builder._initial_context_text）。"""
+    for msg in state.get("messages", []) or []:
+        if isinstance(msg, HumanMessage):
+            content = msg.content
+            return content if isinstance(content, str) else str(content)
+    return ""
+
+
+def _extract_exception_rip_candidate(
+    text: str,
+) -> tuple[Optional[str], Optional[int]]:
+    """从 Step 0 文本中提取裸符号名候选（未过统一停用词）与十进制偏移，
+    最佳努力实现。返回 (symbol, offset)；无法解析时各自为 None。
+
+    [修复：代码评审 P0-2] 优先匹配 crash 的 "[exception RIP: sym+N]" 格式
+    （真实格式，偏移为十进制），回退匹配 dmesg 的 "RIP: seg:sym+0xN" 行
+    （该行偏移是十六进制，与前者不同进制，分开两个正则各自处理，不能
+    混用同一个 int() 转换）。
+    """
+    match = _EXCEPTION_RIP_BRACKET_RE.search(text)
+    if match:
+        symbol = match.group(1)
+        offset = int(match.group(2)) if match.group(2) is not None else None
+        return symbol, offset
+    match = _EXCEPTION_RIP_LINE_RE.search(text)
+    if match:
+        return match.group(1), None
+    return None, None
+
+
+def _build_query_fingerprint_from_state(
+    state: AgentState,
+) -> "tuple[object | None, bool]":
+    """从 AgentState 构建本轮查询用的 CaseFingerprint；签名未分类/unknown
+    或映射失败时返回 (None, False)（调用方据此判定"预期跳过"而非"错误"）。
+
+    返回 (fingerprint, salt_missing)：salt_missing 为 True 时表示
+    VMCORE_CASE_HMAC_SALT 未配置，OOT 模块维度已按 doc 第 3.2 节 fail-safe
+    策略跳过（fingerprint.implicated_oot_modules 为空列表），调用方应据此
+    递增 case_retrieval_errors（这不是"检索失败"，是预期的降级，但仍需
+    留痕供运维发现盐缺失问题）。
+    """
+    # 直接从子模块导入（而非从包 __init__ 做属性转发）：测试文件用
+    # sys.modules.setdefault("src.case_memory", stub_module) 手搭命名空间
+    # 包以隔离加载 src.react.*，这个空壳模块没有真正执行 __init__.py，
+    # `from src.case_memory import X` 会在该场景下找不到属性而报错；
+    # 子模块导入（Python 会按 __path__ 单独定位 schema.py 文件）不受影响。
+    from src.case_memory.schema import (
+        CaseFingerprint,
+        CaseMemorySaltMissingError,
+        compute_module_hmac,
+        derive_signature_family,
+    )
+    from src.case_memory.retriever import (
+        extract_dmesg_signals,
+        extract_primary_frames_multi_task,
+        extract_primary_frames_single,
+        extract_stall_modes,
+        filter_exception_rip,
+    )
+    from src.case_memory.store import CURRENT_FINGERPRINT_VERSION
+
+    signature_class = state.get("current_signature_class")
+    if not signature_class or signature_class == "unknown":
+        return None, False
+    try:
+        signature_family = derive_signature_family(signature_class)
+    except ValueError:
+        return None, False
+
+    step0_text = _initial_step0_text(state)
+    rip_candidate, exception_rip_offset = _extract_exception_rip_candidate(step0_text)
+    exception_rip = filter_exception_rip(rip_candidate)
+    # [修复：代码评审 P0-2.3] hang_stall 家族（多任务 hung_task dmesg 场景）
+    # 需要用 extract_primary_frames_multi_task 做"按任务分组、每任务取前 N
+    # 帧"的聚合，而不是对整段文本做单任务提取——否则多个任务栈会被当作
+    # 一条连续栈处理，帧数配额被第一个任务耗尽，后续任务的帧完全丢失。
+    if signature_family == "hang_stall":
+        primary_frames = extract_primary_frames_multi_task(step0_text)
+    else:
+        primary_frames = extract_primary_frames_single(step0_text.splitlines())
+    stall_modes = extract_stall_modes(step0_text)
+    dmesg_signals = extract_dmesg_signals(step0_text)
+
+    # [修复：代码评审 P0-6.2] 查询侧（本次分析的 vmcore）的 OOT 模块名来自
+    # Step 0 旁路采集，是明文；但按 schema.py 文档字符串的设计，案例库里
+    # 蒸馏出的历史案例 implicated_oot_modules 存的是 "hmac:<16hex>"。两边
+    # 格式不一致会导致 Jaccard 永远算不出任何交集——这不只是隐私问题，是
+    # 检索功能性失效。这里对查询侧同样做 HMAC 摘要，与案例库格式对齐。
+    raw_oot_modules = sorted(set(state.get("oot_modules_step0") or []))
+    salt = os.environ.get("VMCORE_CASE_HMAC_SALT")
+    salt_missing = False
+    implicated_oot_modules: list[str] = []
+    loaded_oot_modules: list[str] = []
+    if raw_oot_modules:
+        # [修复：代码评审 P0-2.2，doc 第 3.1 节 CaseFingerprint 字段设计]
+        # schema.py 明确要求 implicated_oot_modules 只存"崩溃路径涉事"
+        # 模块，loaded_oot_modules 存"带 taint 标记但未出现在崩溃路径"的
+        # 常驻模块——之前全部无区分地塞进 implicated_oot_modules，在装有
+        # 常驻安全/监控 OOT agent 的生产机群上会虑高打分。
+        # 区分依据：模块名是否以 "[modname]" 形式（真实 crash bt/dmesg
+        # Call Trace 帧尾部标记模块来源的语法，已用项目 reports/
+        # 127.0.0.1-2026-11-24-12-01-20-20261127-232606.md 第 234/239 行的
+        # "rcu_stall_thread+0xed/0x210 [rcu_stall_mod]" 此类真实格式核实）
+        # 出现在 Step 0 文本中。
+        # step0_text 在上文已计算，直接复用，不重复调用 _initial_step0_text。
+        raw_implicated: list[str] = []
+        raw_loaded: list[str] = []
+        for module_name in raw_oot_modules:
+            bracket_pattern = re.compile(r"\[" + re.escape(module_name) + r"\]")
+            if bracket_pattern.search(step0_text):
+                raw_implicated.append(module_name)
+            else:
+                raw_loaded.append(module_name)
+
+        try:
+            implicated_oot_modules = sorted(
+                compute_module_hmac(name, salt) for name in raw_implicated
+            )
+            loaded_oot_modules = sorted(
+                compute_module_hmac(name, salt) for name in raw_loaded
+            )
+        except CaseMemorySaltMissingError:
+            # fail-safe（doc 第 3.2 节）：跳过 OOT 维度匹配，不中断指纹构建。
+            salt_missing = True
+            implicated_oot_modules = []
+            loaded_oot_modules = []
+
+    fingerprint = CaseFingerprint(
+        fingerprint_version=CURRENT_FINGERPRINT_VERSION,
+        signature_class=signature_class,
+        signature_family=signature_family,
+        kernel_release=state.get("kernel_release"),
+        kernel_major=state.get("kernel_major"),
+        distro_tag=state.get("distro_tag") or "unknown",
+        stall_modes=stall_modes,
+        implicated_oot_modules=implicated_oot_modules,
+        loaded_oot_modules=loaded_oot_modules,
+        exception_rip=exception_rip,
+        # exception_rip_offset=None 时视为"未知"，_exception_rip_score 的
+        # +0.04 加分分支只在两侧都非 None 且相等时触发（配合 kernel_release
+        # 同样精确相等），仅当 exception_rip 本身被统一停用词过滤为 None 时
+        # 才一并置空，避免孤立的偏移数字脱离符号名语境被误用于打分。
+        exception_rip_offset=exception_rip_offset if exception_rip else None,
+        primary_frames=primary_frames,
+        dmesg_signals=dmesg_signals,
+    )
+    return fingerprint, salt_missing
+
+
+def _case_memory_updates(
+    state: AgentState, case_retriever: object | None, case_memory_mode: str
+) -> dict:
+    """案例记忆 Shadow 检索的全部副作用收敛在此；off 模式或无检索器时零成本跳过。"""
+    if case_memory_mode not in ("shadow", "inject") or case_retriever is None:
+        return {}
+
+    # [修复：代码评审 P0-5] case_store_version/stale_case_count 该检索器在
+    # 启动时就已确定，与本次检索是否命中无关；每轮都将其带回，草不
+    # 需要"只在首轮写回"的逻辑：state 对这两个字段是覆盖语义，每轮写
+    # 同样的值不会产生副作用。
+    store_metadata = {
+        "case_store_version": getattr(case_retriever, "case_store_version", None),
+        "stale_case_count": getattr(case_retriever, "stale_case_count", 0),
+    }
+    # [修复：代码评审发现的新引入 P0] case_retrieval_errors 是覆盖语义
+    # （非 Annotated add，见 graph_state.py 注释），上一版每轮都把
+    # case_retriever.case_retrieval_errors（启动加载期固定不变的常量）
+    # 重新加到已经写回过的 state 值上，导致同一个启动错误被跨轮重复计数、
+    # 线性膨胀（5 轮后 1 个真实错误会报告成 5 个）。
+    # 修复：只在 state 里还没有这个字段时（本次运行的第一轮）才用
+    # store 的值作为起点；后续轮次只以 state 里已有的值为基础递增，
+    # 不再重新叠加 store 的常量。
+    if state.get("case_retrieval_errors") is None:
+        base_errors = int(getattr(case_retriever, "case_retrieval_errors", 0) or 0)
+    else:
+        base_errors = int(state.get("case_retrieval_errors") or 0)
+
+    try:
+        query_fingerprint, salt_missing = _build_query_fingerprint_from_state(state)
+    except Exception as exc:  # fail-open：指纹构建失败不影响核心推理
+        logger.warning("Case-memory fingerprint construction failed: %s", exc)
+        return {**store_metadata, "case_retrieval_errors": base_errors + 1}
+
+    if query_fingerprint is None:
+        # 签名未分类/unknown：按 Turn 1 零检索规则静默跳过，这是预期状态，
+        # 不额外递增 case_retrieval_errors（base_errors 本身可能已因
+        # case_retriever 启动时的 fail-open 累计而非零，这里原样带回，
+        # 不是强制置 0）。仍要带回 store_metadata 与 case_retrieval_errors，
+        # 保证本函数所有分支的返回字典形状一致，.audit.json 不会因为
+        # 走了哪条分支而缺字段。
+        return {**store_metadata, "case_retrieval_errors": base_errors}
+
+    if salt_missing:
+        # [修复：代码评审 P0-6.2 / doc 第 3.2 节 fail-safe] 盐缺失时 OOT
+        # 维度已在 _build_query_fingerprint_from_state 里跳过匹配，这里只需
+        # 递增计数、记录日志，仍继续执行检索（其余维度仍有效）。
+        logger.error(
+            "VMCORE_CASE_HMAC_SALT is not configured; OOT module dimension "
+            "skipped for this turn's case-memory query."
+        )
+        base_errors += 1
+
+    # 同签名防抖：_initial_step0_text 每轮读取的是固定不变的首条消息，一旦
+    # signature_class 确定下来，后续每一轮的查询指纹在 Phase 0b 当前实现下
+    # 实质不变（oot_modules_step0 同样在 Step 0 之后不再变化）。若不防抖，
+    # shadow_case_hits 会每轮追加一条内容完全重复的记录，徒增审计文件体积、
+    # 不提供任何新信息。这里只在"签名类别变化"时才重新检索；同签名类别
+    # 下的后续轮次直接跳过，不追加新的 shadow_case_hits 条目。
+    prior_hits = state.get("shadow_case_hits") or []
+    if prior_hits:
+        last_signature_class = (prior_hits[-1].get("query_fingerprint") or {}).get(
+            "signature_class"
+        )
+        if last_signature_class == query_fingerprint.signature_class:
+            return {**store_metadata, "case_retrieval_errors": base_errors}
+
+    try:
+        from src.case_memory.retriever import retrieve_case_hints
+
+        result = retrieve_case_hints(query_fingerprint, case_retriever)
+    except Exception as exc:  # fail-open：检索失败不影响核心推理
+        logger.warning("Case-memory retrieval failed: %s", exc)
+        return {**store_metadata, "case_retrieval_errors": base_errors + 1}
+
+    # [P1-3 修复] 逐维分随 hints 一并带回 shadow_case_hits，不进入 CaseHint
+    # 模型本身（extra="forbid"的精简视图，调试字段不应混入其中）。
+    hints_with_breakdown = []
+    for hint in result.hints:
+        hint_dump = hint.model_dump()
+        hint_dump["score_breakdown"] = result.score_breakdowns.get(hint.case_id, {})
+        hints_with_breakdown.append(hint_dump)
+
+    hit_entry = {
+        "query_fingerprint": query_fingerprint.model_dump(),
+        "hints": hints_with_breakdown,
+        "cross_signature_top1": result.cross_signature_top1,
+    }
+    return {
+        **store_metadata,
+        "case_retrieval_errors": base_errors,
+        "shadow_case_hits": [hit_entry],
+    }
+
+
+async def call_llm_analysis(
+    state: AgentState,
+    llm,
+    *,
+    case_retriever: object | None = None,
+    case_memory_mode: str = "off",
+) -> dict:
+    """``call_llm_analysis`` 薄外层 wrapper（Phase 0b，doc 第 5 节）。
+
+    先执行既有核心推理逻辑（``_call_llm_analysis_core``，完全不感知案例
+    记忆），再按需叠加案例记忆 Shadow 检索的只读副作用，单一出口合并
+    ``{**case_memory_updates, **core_result}``。``case_memory_mode == "off"``
+    （默认）或未传入 ``case_retriever`` 时与改造前逐字节一致。
+    """
+    core_result = await _call_llm_analysis_core(state, llm)
+    case_memory_updates = _case_memory_updates(state, case_retriever, case_memory_mode)
+    return {**case_memory_updates, **core_result}
 
 
 async def structure_reasoning_content(state: AgentState, llm) -> dict:
