@@ -780,12 +780,14 @@ class ModuleSourceTests(unittest.TestCase):
         self.assertIn(str(self.mod_dir.resolve()), payload["module_source_roots"])
 
     def test_build_tool_payload_does_not_inject_for_grep(self) -> None:
-        """module_source_roots is only injected for read_source, not other tools."""
+        """module_source_roots is injected for read_source/grep_source/source_status
+        (all three accept and use it server-side), but not for tools whose
+        signature has no such parameter, e.g. list_writers."""
         from src.mcp_tools.kernel_source.client import build_tool_payload
 
         payload = build_tool_payload(
-            "grep_source",
-            {"pattern": "rcu_read_lock"},
+            "list_writers",
+            {"field": "rcu_state.gp_seq"},
             {"debug_symbol_paths": [str(self.mod_ko)]},
         )
         self.assertNotIn("module_source_roots", payload)

@@ -92,7 +92,8 @@ class ReportGateSeparationTests(unittest.TestCase):
             )
         )
         self.assertNotIn("结论适用范围", report)
-        self.assertIn("全部关键验证环节均已获得确定性证据支持", report)
+        self.assertIn("以上必需验证环节", report)
+        self.assertIn("均已获得确定性证据支持", report)
 
     def test_verification_summary_accepts_serialized_gates(self) -> None:
         report = generate_markdown_report(
@@ -221,7 +222,8 @@ class ReportGateSeparationTests(unittest.TestCase):
                 managed_gates=gates,
             )
         )
-        self.assertIn("全部关键验证环节均已获得确定性证据支持", report)
+        self.assertIn("以上必需验证环节", report)
+        self.assertIn("均已获得确定性证据支持", report)
         self.assertNotIn("结论适用范围", report)
 
 
