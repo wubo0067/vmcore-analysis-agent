@@ -76,6 +76,68 @@ _MOD_ERROR_TOKENS = (
     "error:",
 )
 
+# 已确认的"致命、不可重试"crash 启动错误特征词（必须用真实事故样本校验后才能加入，
+# 不可凭空臆测）。命中时说明 vmcore/vmlinux 组合本身就无法分析，重试/重建会话毫无
+# 意义——目前只收录 2026-12-05 真实事故核实过的一条：vmlinux 与 vmcore 内核版本不
+# 匹配（crash 会先打印这行 WARNING，随后刷一长串 "seek error: ... (per_cpu)" 噪音，
+# 若只保留缓冲区尾部会把这行真正的根因挤出去，因此检测必须扫描完整缓冲区）。
+_FATAL_STARTUP_ERROR_TOKENS = (
+    "kernel version inconsistency",
+)
+
+# session 级与 pool 级返回给调用方的致命错误前缀，必须与 nodes.TOOL_ERROR_PREFIXES
+# 保持一致，否则 ReAct 循环会把这类失败误判为正常工具输出（"✓ 完成"）。
+CRASH_FATAL_ERROR_PREFIX = "[CRASH FATAL ERROR]"
+# 会话级"可能只是临时抖动、下次还能重试"的错误前缀（区别于上面的致命前缀）；
+# nodes.TOOL_ERROR_PREFIXES 同样引用这个常量，而不是各自硬编码字面量。
+CRASH_SESSION_ERROR_PREFIX = "[CRASH SESSION ERROR]"
+
+
+class CrashStartupFatalError(RuntimeError):
+    """crash 启动期缓冲区命中已知致命、不可重试错误时抛出。
+
+    与普通的超时/EOF/I-O 错误不同：捕获到此异常后，session 与 pool 两层都不应再
+    重试或重建会话，而应直接把原始错误原因透传给调用方。
+    """
+
+
+def _detect_fatal_crash_startup_error(buf: bytes) -> Optional[str]:
+    """在 crash 启动期收到的完整缓冲区里查找已知致命错误特征词。
+
+    必须传入目前为止收到的完整缓冲区，不能只传尾部切片：真实事故中
+    "WARNING: kernel version inconsistency ..." 这一行后面紧跟着几十行不相关的
+    "seek error: ... (per_cpu)" 刷屏，若只记录最后 300/500 字节，这行真正的根因
+    反而会被挤出去，导致日志里完全看不到。
+
+    命中则返回匹配到的特征词（用于日志与错误文案），否则返回 None。
+    """
+    text = buf.decode("utf-8", errors="replace").lower()
+    for token in _FATAL_STARTUP_ERROR_TOKENS:
+        if token in text:
+            return token
+    return None
+
+
+# 异常 message / 返回给调用方的错误文案里嵌入的缓冲区长度上限：完整内容已经在
+# _detect_fatal_crash_startup_error 命中前就被写进日志，这里只需要给人类读者和
+# 下游（Stage 0 error.message、SSE、报告）一个有界摘要，避免几十 KB 的 seek
+# error 刷屏一路传播到报告正文。
+_FATAL_ERROR_MESSAGE_HEAD_CHARS = 2048
+_FATAL_ERROR_MESSAGE_TAIL_CHARS = 2048
+
+
+def _truncate_for_error_message(text: str) -> str:
+    """把可能很长的 crash 启动期输出裁成"头部 + 省略提示 + 尾部"的有界摘要。"""
+    total = len(text)
+    limit = _FATAL_ERROR_MESSAGE_HEAD_CHARS + _FATAL_ERROR_MESSAGE_TAIL_CHARS
+    if total <= limit:
+        return text
+    head = text[:_FATAL_ERROR_MESSAGE_HEAD_CHARS]
+    tail = text[-_FATAL_ERROR_MESSAGE_TAIL_CHARS:]
+    return (
+        f"{head}\n...[{total - limit} more chars truncated; see the daemon log for "
+        f"the full output]...\n{tail}"
+    )
 DEFAULT_COMMAND_TIMEOUT = 180.0
 DEFAULT_STARTUP_TIMEOUT = 120.0
 DEFAULT_MAX_OUTPUT_CHARS = 40_000
@@ -334,6 +396,9 @@ class PersistentCrashSession:
         self.last_used_at = self.created_at
         self.command_count = 0
         self.restart_count = 0
+        # 命中 _FATAL_STARTUP_ERROR_TOKENS 时记录致命原因；一旦非 None，session 和
+        # pool 两层都不再对这个会话重试/重建（见 execute() 顶部短路检查）。
+        self._fatal_reason: Optional[str] = None
 
         self._start()
 
@@ -360,6 +425,16 @@ class PersistentCrashSession:
     def is_unusable(self) -> bool:
         """会话已确认无法继续服务（crash 退出且重启失败），池应摘除而非复用。"""
         return self._closed
+
+    @property
+    def fatal_reason(self) -> Optional[str]:
+        """命中已知致命、不可重试启动错误时的原因文本；否则为 None。
+
+        公开只读属性（而非让 pool 直接访问 `_fatal_reason` 私有字段）：既遵循
+        `is_unusable` 的既有模式，也让测试里注入的 session 替身（未设置该属性时
+        `getattr(..., None)` 天然兼容）不会在 pool 侧触发 AttributeError。
+        """
+        return self._fatal_reason
 
     def rss_kb(self) -> int:
         """读取 /proc/<pid>/status 中的 VmRSS（KB），非 Linux 或已退出返回 0。"""
@@ -478,16 +553,32 @@ class PersistentCrashSession:
             )
         except Exception as exc:
             rc = proc.poll()
-            logger.error(
-                "Failed to initialize persistent crash session pid=%s exit_code=%s for %s "
-                "after %.2fs: %s",
-                proc.pid,
-                rc,
-                self.vmcore_path,
-                time.monotonic() - t0,
-                exc,
-            )
-            self._force_kill(reason="startup initialization failed")
+            if isinstance(exc, CrashStartupFatalError):
+                # 致命、不可重试错误：不再走"下次 execute() 时 is_alive()==False 才
+                # 发现、重启一次再放弃"的旧路径——立刻标记 _fatal_reason 并
+                # mark_closed=True，execute() 顶部会在第一次调用时就短路返回，
+                # 不会再为这个会话拉起第二个 crash 子进程。
+                self._fatal_reason = str(exc)
+                logger.error(
+                    "Persistent crash session pid=%s for %s hit a fatal, non-retryable "
+                    "startup error after %.2fs; will not retry: %s",
+                    proc.pid,
+                    self.vmcore_path,
+                    time.monotonic() - t0,
+                    exc,
+                )
+                self._force_kill(mark_closed=True, reason=f"fatal startup error: {exc}")
+            else:
+                logger.error(
+                    "Failed to initialize persistent crash session pid=%s exit_code=%s for %s "
+                    "after %.2fs: %s",
+                    proc.pid,
+                    rc,
+                    self.vmcore_path,
+                    time.monotonic() - t0,
+                    exc,
+                )
+                self._force_kill(reason="startup initialization failed")
 
     def restart(self) -> None:
         """强制清理旧进程并重新拉起常驻 crash 会话。"""
@@ -524,6 +615,23 @@ class PersistentCrashSession:
         )
 
         with self._io_lock:
+            if self._fatal_reason is not None:
+                # 致命、不可重试错误：既不重启也不重试，直接把原因透传给调用方。
+                logger.warning(
+                    "[execute] pid=%s vmcore=%s rejected command '%.80s': fatal "
+                    "non-retryable startup error (%s)",
+                    self.pid,
+                    self.vmcore_path,
+                    command_or_script,
+                    self._fatal_reason,
+                )
+                return (
+                    f"{CRASH_FATAL_ERROR_PREFIX} Crash session for {self.vmcore_path} "
+                    f"cannot be started: {self._fatal_reason}. This is not retryable "
+                    "(e.g. a vmlinux/vmcore version mismatch) — fix the root cause "
+                    "before retrying; retrying this vmcore/vmlinux combination will "
+                    "fail again."
+                )
             if self._closed:
                 # 已确认坏死的会话不再尝试重启，交由池摘除后新建
                 logger.warning(
@@ -533,7 +641,7 @@ class PersistentCrashSession:
                     command_or_script,
                 )
                 return (
-                    f"[CRASH SESSION ERROR] Crash session for {self.vmcore_path} is no "
+                    f"{CRASH_SESSION_ERROR_PREFIX} Crash session for {self.vmcore_path} is no "
                     "longer usable; it must be recreated."
                 )
             if not self.is_alive():
@@ -546,6 +654,27 @@ class PersistentCrashSession:
                     self.restart_count,
                 )
                 self.restart()
+                if self._fatal_reason is not None:
+                    # restart() 内部的 _start() 不会向上抛异常（即便命中致命错
+                    # 误），所以必须在这里重新检查一次；否则会继续往下走到
+                    # _send_and_collect，那里只会看到"会话未启动"的通用
+                    # RuntimeError，被下面的 except (EOFError, OSError, RuntimeError)
+                    # 分支当成可重试错误，再触发一轮不必要的重启重试。
+                    logger.warning(
+                        "[execute] pid=%s vmcore=%s rejected command '%.80s': restart "
+                        "hit a fatal, non-retryable startup error (%s)",
+                        self.pid,
+                        self.vmcore_path,
+                        command_or_script,
+                        self._fatal_reason,
+                    )
+                    return (
+                        f"{CRASH_FATAL_ERROR_PREFIX} Crash session for {self.vmcore_path} "
+                        f"cannot be started: {self._fatal_reason}. This is not retryable "
+                        "(e.g. a vmlinux/vmcore version mismatch) — fix the root cause "
+                        "before retrying; retrying this vmcore/vmlinux combination will "
+                        "fail again."
+                    )
 
             prepared_lines, pending_mods = self._prepare_lines(
                 command_or_script, is_script=is_script
@@ -632,7 +761,7 @@ class PersistentCrashSession:
                         mark_closed=True, reason="restart after I/O error failed"
                     )
                     return (
-                        f"[CRASH SESSION ERROR] Crash session for {self.vmcore_path} "
+                        f"{CRASH_SESSION_ERROR_PREFIX} Crash session for {self.vmcore_path} "
                         f"cannot be restarted: {restart_exc} (previous error: {exc})"
                     )
                 prepared_lines, pending_mods = self._prepare_lines(
@@ -688,7 +817,7 @@ class PersistentCrashSession:
                         mark_closed=True, reason="retry failed after restart"
                     )
                     return (
-                        f"[CRASH SESSION ERROR] Crash session for {self.vmcore_path} "
+                        f"{CRASH_SESSION_ERROR_PREFIX} Crash session for {self.vmcore_path} "
                         f"cannot be restarted: {retry_exc}"
                     )
 
@@ -883,6 +1012,24 @@ class PersistentCrashSession:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 rc = proc.poll()
+                fatal_reason = _detect_fatal_crash_startup_error(bytes(buf))
+                if fatal_reason is not None:
+                    logger.error(
+                        "[pty io] pid=%s timed out waiting for crash> prompt after %.1fs, "
+                        "but the buffer already contains a fatal, non-retryable startup "
+                        "error (%s) — likely crash hung after printing the warning "
+                        "instead of exiting; full buffer (%d bytes): %r",
+                        proc.pid,
+                        timeout,
+                        fatal_reason,
+                        len(buf),
+                        bytes(buf).decode("utf-8", errors="replace"),
+                    )
+                    raise CrashStartupFatalError(
+                        f"crash timed out after printing a known fatal error "
+                        f"({fatal_reason}) instead of exiting; see full output: "
+                        f"{_truncate_for_error_message(buf.decode('utf-8', errors='replace'))}"
+                    )
                 state_desc = (
                     f"exit_code={rc}"
                     if rc is not None
@@ -914,6 +1061,22 @@ class PersistentCrashSession:
             if not rlist:
                 rc = proc.poll()
                 if rc is not None:
+                    fatal_reason = _detect_fatal_crash_startup_error(bytes(buf))
+                    if fatal_reason is not None:
+                        logger.error(
+                            "[pty io] pid=%s crash exited with exit_code=%s after a fatal, "
+                            "non-retryable startup error (%s); full buffer (%d bytes): %r",
+                            proc.pid,
+                            rc,
+                            fatal_reason,
+                            len(buf),
+                            bytes(buf).decode("utf-8", errors="replace"),
+                        )
+                        raise CrashStartupFatalError(
+                            f"crash exited with exit_code={rc} due to a known fatal error "
+                            f"({fatal_reason}); see full output: "
+                            f"{_truncate_for_error_message(buf.decode('utf-8', errors='replace'))}"
+                        )
                     logger.error(
                         "[pty io] pid=%s crash exited with exit_code=%s while waiting for "
                         "prompt after %.1fs; last 500 bytes: %r",
@@ -930,6 +1093,22 @@ class PersistentCrashSession:
             try:
                 chunk = os.read(master_fd, 65536)
             except OSError as exc:
+                fatal_reason = _detect_fatal_crash_startup_error(bytes(buf))
+                if fatal_reason is not None:
+                    logger.error(
+                        "[pty io] pid=%s PTY read error after a fatal, non-retryable "
+                        "startup error (%s): %s; full buffer (%d bytes): %r",
+                        proc.pid,
+                        fatal_reason,
+                        exc,
+                        len(buf),
+                        bytes(buf).decode("utf-8", errors="replace"),
+                    )
+                    raise CrashStartupFatalError(
+                        f"crash PTY closed due to a known fatal error ({fatal_reason}); "
+                        f"see full output: "
+                        f"{_truncate_for_error_message(buf.decode('utf-8', errors='replace'))}"
+                    ) from exc
                 logger.error(
                     "[pty io] pid=%s PTY read error while waiting for prompt: %s",
                     proc.pid,
@@ -937,6 +1116,21 @@ class PersistentCrashSession:
                 )
                 raise EOFError(f"crash PTY closed while waiting for prompt: {exc}") from exc
             if not chunk:
+                fatal_reason = _detect_fatal_crash_startup_error(bytes(buf))
+                if fatal_reason is not None:
+                    logger.error(
+                        "[pty io] pid=%s EOF after a fatal, non-retryable startup error "
+                        "(%s); full buffer (%d bytes): %r",
+                        proc.pid,
+                        fatal_reason,
+                        len(buf),
+                        bytes(buf).decode("utf-8", errors="replace"),
+                    )
+                    raise CrashStartupFatalError(
+                        f"EOF from crash PTY due to a known fatal error ({fatal_reason}); "
+                        f"see full output: "
+                        f"{_truncate_for_error_message(buf.decode('utf-8', errors='replace'))}"
+                    )
                 logger.error(
                     "[pty io] pid=%s EOF reading PTY while waiting for prompt after "
                     "%.1fs; last 300 bytes: %r",
@@ -1302,6 +1496,13 @@ class CrashSessionPool:
         # 按 key 的"创建中"计数：防止同一 vmcore 并发创建多个会话突破 slots_per_vmcore
         self._creating_by_key: dict[tuple[str, str], int] = {}
         self._shutdown = False
+        # 已确认"致命、不可重试"的 (vmcore, vmlinux) 组合：value 是记录下来的原因。
+        # 命中后，该 key 的所有后续 execute() 请求（包括同一批并发请求里排在后面的
+        # 那些）都直接返回致命错误，不再拉起任何新的 crash 子进程；通过 evict() 清除。
+        # 只增不减（除显式 evict()），理论上无界增长；实际量级由"被喂过多少个坏
+        # vmcore"决定，单条记录仅几百字节，对长驻 daemon 可接受。如果未来需要更
+        # 严格的上限，可参考 reap_idle() 加一个基于时间戳的 TTL 清理。
+        self._fatal_keys: dict[tuple[str, str], str] = {}
 
         self._hits = 0
         self._misses = 0
@@ -1542,6 +1743,26 @@ class CrashSessionPool:
         """借出对应 vmcore 的常驻会话执行命令并在完成后归还。"""
         logger = _get_logger()
         t_total = time.monotonic()
+        key = self._normalize_key(vmcore_path, vmlinux_path)
+        with self._cond:
+            known_fatal_reason = self._fatal_keys.get(key)
+        if known_fatal_reason is not None:
+            # 已知致命组合：不再调用 _acquire_slot，不拉起任何新的 crash 子进程——
+            # 这是避免"同一批并发的 sys/sys -t/bt/mod 请求各自重新尝试一遍"的关键。
+            logger.warning(
+                "[pool execute] vmcore=%s rejected command '%.80s': known fatal, "
+                "non-retryable startup error (%s); not spawning a new crash session",
+                vmcore_path,
+                command_or_script,
+                known_fatal_reason,
+            )
+            return (
+                f"{CRASH_FATAL_ERROR_PREFIX} Crash session for {vmcore_path} cannot be "
+                f"started: {known_fatal_reason}. This vmcore/vmlinux combination is "
+                "marked permanently unusable for this daemon's lifetime; fix the root "
+                "cause (e.g. use the matching vmlinux) or call the /evict endpoint for "
+                "this vmcore to clear this state before retrying."
+            )
         slot = self._acquire_slot(vmcore_path, vmlinux_path)
         t_acquired = time.monotonic()
         logger.info(
@@ -1566,6 +1787,20 @@ class CrashSessionPool:
             self._release_slot(slot)
 
         # 会话内部已确认坏死（crash 退出且重启失败）时主动摘除，避免后续命令反复复用
+        # 用 getattr 而非直接访问属性：测试里注入的 session 替身不一定实现
+        # fatal_reason，getattr 默认值让这些替身保持兼容，不会抛 AttributeError。
+        session_fatal_reason = getattr(session, "fatal_reason", None)
+        if session_fatal_reason is not None:
+            # 记住这个 key 是致命的：后续（包括本批并发里排在后面的）请求都不会再
+            # 为同一个 vmcore/vmlinux 组合创建新会话。
+            with self._cond:
+                self._fatal_keys[slot.key] = session_fatal_reason
+            logger.error(
+                "[pool execute] vmcore=%s marked permanently fatal after '%.80s': %s",
+                vmcore_path,
+                command_or_script,
+                session_fatal_reason,
+            )
         if session.is_unusable:
             logger.warning(
                 "[pool execute] vmcore=%s session pid=%s is unusable after '%.80s'; "
@@ -1606,6 +1841,10 @@ class CrashSessionPool:
         key = self._normalize_key(vmcore_path, vmlinux_path)
         to_close: list[PersistentCrashSession] = []
         with self._cond:
+            # 显式 evict 是人工恢复的入口：无论当前是否还有存活槽位，都清除该 key
+            # 的"致命"标记，允许下一次 execute() 重新尝试（例如用户已换上匹配的
+            # vmlinux）。
+            self._fatal_keys.pop(key, None)
             slot_list = self._slots.get(key, [])
             remaining: list[_SessionSlot] = []
             for slot in slot_list:
@@ -1624,7 +1863,15 @@ class CrashSessionPool:
         return len(to_close)
 
     def evict_all_idle(self) -> int:
-        """主动释放池内所有当前空闲的常驻会话（不关闭会话池本身，不影响后续 /execute）。"""
+        """主动释放池内所有当前空闲的常驻会话（不关闭会话池本身，不影响后续 /execute）。
+
+        注意：与 `evict()` 不同，本方法**不**清除 `_fatal_keys` 标记。`evict()` 是
+        针对单个 (vmcore, vmlinux) 的显式恢复入口（典型场景：用户已换上匹配的
+        vmlinux，想让下次请求重新尝试），而本方法是批量释放空闲会话的housekeeping
+        操作，与"是否允许某个已知致命组合重新尝试"是两件不相关的事——若在这里顺带
+        清掉致命标记，会在用户没有明确表态"我已经修好了"的情况下，让下一次对坏
+        vmcore 的请求又重新拉起一次注定失败的 crash 进程。这是有意为之，不是遗漏。
+        """
         to_close: list[PersistentCrashSession] = []
         with self._cond:
             for key, slot_list in list(self._slots.items()):
@@ -1720,6 +1967,7 @@ class CrashSessionPool:
                 "hits": self._hits,
                 "misses": self._misses,
                 "evictions": self._evictions,
+                "fatal_vmcore_count": len(self._fatal_keys),
                 "sessions": sessions_info,
             }
 

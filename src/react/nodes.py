@@ -77,7 +77,21 @@ NO_PROGRESS_STREAK_LIMIT = 3
 # 转成普通文本返回：lock_hang/server.py 返回 "Failed to analyze ..."，
 # kernel_source/tools.py 返回 "SOURCE_ERROR ..."。这些都必须计入 tool_error，
 # 否则整轮失败会被记成 executed，收尾豁免 A 不会生效。
-TOOL_ERROR_PREFIXES = ("[error]", "Failed to analyze ", "SOURCE_ERROR")
+TOOL_ERROR_PREFIXES = (
+    "[error]",
+    "Failed to analyze ",
+    "SOURCE_ERROR",
+    # crash/session_pool.py 返回的会话级错误：前者是可能只是临时抖动、下次还能重试
+    # 的会话失效；后者是已确认的致命、不可重试错误（如 vmlinux/vmcore 版本不匹
+    # 配）。两者都必须计入 tool_error，否则 ReAct 循环会把失败误判为正常工具输出
+    # （日志里显示"✓ 完成"）。字符串必须与 session_pool.py 的
+    # CRASH_SESSION_ERROR_PREFIX / CRASH_FATAL_ERROR_PREFIX 保持一致——这里不直接
+    # import session_pool 模块（ReAct 执行器层不应钻进某个具体 MCP provider 的内
+    # 部实现，项目里没有任何其他模块这样做过），改由
+    # tests/test_crash_fatal_startup.py 的交叉一致性测试防止两处字面量漂移。
+    "[CRASH SESSION ERROR]",
+    "[CRASH FATAL ERROR]",
+)
 
 
 def _is_tool_error_output(content: str) -> bool:
@@ -803,6 +817,35 @@ async def collect_crash_init_data(
     try:
         # 委托给 dispatch_crash_commands 处理工具加载和执行
         matched_results = await dispatch_crash_commands(DEFAULT_CRASH_COMMANDS, state)
+
+        # [新增] 若任一 Stage 0 命令命中已知致命、不可重试的 crash 启动错误（如
+        # vmlinux/vmcore 内核版本不匹配），直接短路收尾：不解析剩余命令输出、不触
+        # 碰 dmesg、不进入 LLM 分析轮次。这类组合重试/继续分析都毫无意义，而且
+        # session_pool 已经按 (vmcore, vmlinux) 记住了这个致命状态，本函数并发派发
+        # 的其余 Stage 0 命令此时大概率也会拿到同一条错误。
+        fatal_crash_error: Optional[str] = None
+        if matched_results:
+            for _fatal_cmd, _fatal_output in matched_results:
+                if isinstance(_fatal_output, str) and _fatal_output.startswith(
+                    "[CRASH FATAL ERROR]"
+                ):
+                    fatal_crash_error = _fatal_output
+                    break
+
+        if fatal_crash_error is not None:
+            logger.error(
+                "Stage 0 hit a fatal, non-retryable crash startup error; aborting "
+                "analysis without calling the LLM: %s",
+                fatal_crash_error,
+            )
+            return {
+                "step_count": 0,
+                "error": {
+                    "message": fatal_crash_error,
+                    "node": collect_crash_init_data_node,
+                    "is_error": True,
+                },
+            }
 
         if matched_results:
             # 汇总结果
