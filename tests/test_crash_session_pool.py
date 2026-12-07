@@ -459,6 +459,25 @@ class CrashSessionCrossPlatformUnitTests(unittest.TestCase):
             no_echo.find(tok.encode()),
         )
 
+    def test_find_unlinked_sentinel_accepts_token_right_after_prompt(self) -> None:
+        """ECHO 关闭时 crash 先刷新提示符再输出 !echo 结果，`crash> <token>` 是真实输出。"""
+        tok = "__CRASH_DONE_7956e14b435d__"
+        tb = tok.encode()
+
+        # 日志实锤：会话启动时 `set scroll off` 卡住的缓冲区，token 紧跟在提示符后面
+        prompt_then_token = bytearray(b"scroll: off\r\ncrash> " + tb + b"\r\ncrash> ")
+        self.assertEqual(
+            PersistentCrashSession._find_unlinked_sentinel(prompt_then_token, tb),
+            prompt_then_token.find(tb),
+        )
+
+        # 有回显时回显副本仍靠 `!echo ` 前缀跳过，只取后面那份真实输出
+        echoed = bytearray(b"crash> !echo " + tb + b"\r\ncrash> " + tb + b"\r\ncrash> ")
+        self.assertEqual(
+            PersistentCrashSession._find_unlinked_sentinel(echoed, tb),
+            echoed.rfind(tb),
+        )
+
     def test_read_until_sentinel_accepts_complete_line_without_prompt_or_echo(self) -> None:
         """日志实锤：ECHO 关闭且 crash 延迟刷新提示符时，token 独占完整行即完成。"""
         import src.mcp_tools.crash.session_pool as sp_mod
@@ -489,6 +508,37 @@ class CrashSessionCrossPlatformUnitTests(unittest.TestCase):
             with patch.object(sp_mod.os, "read", side_effect=lambda fd, size: next(reads)):
                 output = session._read_until_sentinel(tok, timeout=1.0)
         self.assertIn("scroll: off (/usr/bin/less)", output)
+
+    def test_read_until_sentinel_accepts_token_right_after_prompt(self) -> None:
+        """日志实锤：ECHO 关闭时提示符先于 !echo 结果到达，`crash> <token>` 不得超时。"""
+        import src.mcp_tools.crash.session_pool as sp_mod
+        from unittest.mock import patch
+
+        tok = "__CRASH_DONE_7956e14b435d__"
+        raw = b"scroll: off\r\ncrash> " + tok.encode() + b"\r\ncrash> "
+        selects = {"count": 0}
+
+        class _Proc:
+            pid = 30062
+
+            @staticmethod
+            def poll() -> None:
+                return None
+
+        def fake_select(*args):
+            # 只送一次数据，之后 PTY 保持安静；若哨兵未被识别就会一直等到超时
+            selects["count"] += 1
+            return ([7], [], []) if selects["count"] == 1 else ([], [], [])
+
+        session = object.__new__(PersistentCrashSession)
+        session._master_fd = 7
+        session._proc = _Proc()
+        session.vmcore_path = "/var/crash/test/vmcore"
+
+        with patch.object(sp_mod.select, "select", side_effect=fake_select):
+            with patch.object(sp_mod.os, "read", side_effect=lambda fd, size: raw):
+                output = session._read_until_sentinel(tok, timeout=1.0)
+        self.assertIn("scroll: off", output)
 
     def test_declared_dead_session_is_dropped_and_replaced(self) -> None:
         import src.mcp_tools.crash.session_pool as sp_mod

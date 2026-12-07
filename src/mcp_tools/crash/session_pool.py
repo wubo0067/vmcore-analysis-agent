@@ -1147,9 +1147,9 @@ class PersistentCrashSession:
     def _find_unlinked_sentinel(buf: bytearray, token_bytes: bytes) -> int:
         """返回第一处"真实输出"的哨兵位置，跳过 PTY 回显的 `!echo <token>` 副本。
 
-        回显行形如 `crash> !echo <token>`，其后紧跟的 token 前面就是 `!echo `；
-        非回显场景下若 crash 提示符还没刷新，上一行的 `crash> ` 之后也可能直接跟着
-        回显。只有前面既不是 `!echo ` 也不是行首 `crash> ` 的 token 才算输出结果。
+        回显的是命令文本本身，形如 `crash> !echo <token>`，所以回显副本前面必然是
+        `!echo `（或其空白变体）。ECHO 关闭时没有回显，crash 会先刷新 `crash> ` 提示符
+        再输出 `!echo` 的结果，因此紧跟在 `crash> ` 后面的 token 是真实输出，不能跳过。
         """
         start = 0
         while True:
@@ -1167,7 +1167,7 @@ class PersistentCrashSession:
                 return pos
 
             line_prefix = bytes(buf[line_start:pos]).strip()
-            if line_prefix in (b"", b"crash>", b"!echo", b"crash> !echo"):
+            if line_prefix in (b"", b"!echo", b"crash> !echo"):
                 start = pos + len(token_bytes)
                 continue
 
