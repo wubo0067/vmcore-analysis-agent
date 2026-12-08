@@ -449,11 +449,12 @@ Daemon endpoints: `GET /health` (active sessions, `VmRSS`, hits/misses/evictions
 |---|---|---|---|---|
 | [`soft_lockup/`](./simulate-crash/soft_lockup/) | `soft_lockup_module.ko` | Four CPU lockup modes selected by `mode`: `busy` (busy-wait with preemption off), `spinlock` (hold a lock while another CPU contends for it), `softirq` (busy-wait in a timer softirq), `irqoff` (busy-wait with interrupts off; requires `allow_irqoff=1`) | `mode`, `cpu_number`, `contender_cpu`, `enable_soft_lockup` (switchable at runtime) | `soft_lockup`; `hard_lockup` for `irqoff` |
 | [`rcu_stall/`](./simulate-crash/rcu_stall/) | `rcu_stall_mod.ko` | A reader thread sleeps for a long time inside `rcu_read_lock()` while a grace-period waiter blocks, producing an RCU stall | `stall_duration_ms` | `rcu_stall` |
+| [`rcu_stall_multi/`](./simulate-crash/rcu_stall_multi/) | `rcu_stall_multi.ko` | Multi-scenario PREEMPT_RCU stall: multiple blocked readers in `blkd_tasks`, late "bystander" readers that queue but don't block the current GP, cross-`rcu_node` CPU placement, read-side nesting, expedited GP, and a blind mode with neutralized thread names | `readers`, `late_readers`, `late_delay_ms`, `hold_ms`, `first_cpu`, `cpu_stride`, `nest`, `expedited`, `blind` | `rcu_stall` |
 | [`dma_memory_corruption/`](./simulate-crash/dma_memory_corruption/) | `dma_memory_corruption_mod.ko` | Simulates a DMA overrun that overwrites a function pointer in an object on the adjacent page; optionally also corrupts that page's `struct page` and crashes in the free path | `enable_dma_corruption`, `corrupt_page_struct`, `corruption_len`, `start_delay_ms` | Pointer-corruption class for the function-pointer mode; the `struct page` mode usually crashes in the page-free path |
 
 Conventions:
 
-- **Build flags**: all three Makefiles use `ccflags-y := -g` and build at the kernel's default `-O2`; **`-O0` / `-Og` are no longer used** (the kernel only supports `-O2` / `-Os`). Functions that must keep their own stack frame are marked `noinline` in the source. Do not strip the `.ko`; pass it to the agent with `--debug-symbols`.
+- **Build flags**: all four Makefiles use `ccflags-y := -g` and build at the kernel's default `-O2`; **`-O0` / `-Og` are no longer used** (the kernel only supports `-O2` / `-Os`). Functions that must keep their own stack frame are marked `noinline` in the source. Do not strip the `.ko`; pass it to the agent with `--debug-symbols`.
 - **Version match**: after building, run `make vermagic` to confirm the `.ko` matches the test machine's kernel (the example environment is `5.14.0-362.24.1.el9_3.x86_64`).
 - **Baseline change**: with `-O2`, instruction offsets and register allocation differ from earlier builds. Reports in `reports/` produced with the old `.ko` files cannot be compared directly; regenerate the vmcores.
 - **Triggering a panic**: soft lockup needs `kernel.softlockup_panic=1`, hard lockup needs `kernel.nmi_watchdog=1` and `kernel.hardlockup_panic=1`, RCU stall needs `kernel.panic_on_rcu_stall=1`, and kdump must be working. See each directory's README for details.
@@ -490,6 +491,7 @@ vmcore-analysis-agent/            # Repository root
 ├── simulate-crash/           # Crash reproduction scenarios (see the section above)
 │   ├── soft_lockup/          # soft/hard lockup: busy / spinlock / softirq / irqoff
 │   ├── rcu_stall/            # RCU stall
+│   ├── rcu_stall_multi/      # RCU stall: multiple blocked readers / bystanders / nesting / expedited
 │   └── dma_memory_corruption/  # DMA overrun / struct page corruption
 ├── reports/                  # Report output directory
 ├── ARCHITECTURE.md           # Architecture and core logic (maintainer's code map)

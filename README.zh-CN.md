@@ -448,11 +448,12 @@ CRASH_MCP_TRANSPORT=streamable-http CRASH_MCP_HOST=127.0.0.1 CRASH_MCP_PORT=8766
 |---|---|---|---|---|
 | [`soft_lockup/`](./simulate-crash/soft_lockup/) | `soft_lockup_module.ko` | 用 `mode` 选择 4 种 CPU 锁死：`busy`（关抢占忙等）、`spinlock`（持锁不放 + 另一 CPU 争抢）、`softirq`（在定时器软中断里忙等）、`irqoff`（关中断忙等，需 `allow_irqoff=1`） | `mode`、`cpu_number`、`contender_cpu`、`enable_soft_lockup`（运行时可切换） | `soft_lockup`；`irqoff` 为 `hard_lockup` |
 | [`rcu_stall/`](./simulate-crash/rcu_stall/) | `rcu_stall_mod.ko` | 读者线程在 `rcu_read_lock()` 内长时间睡眠，配合宽限期等待者，制造 RCU stall | `stall_duration_ms` | `rcu_stall` |
+| [`rcu_stall_multi/`](./simulate-crash/rcu_stall_multi/) | `rcu_stall_multi.ko` | 多场景 PREEMPT_RCU stall：多个阻塞读者进 `blkd_tasks`、迟到"旁观"读者（入队但不阻塞当前 GP）、跨 `rcu_node` 的 CPU 分布、读侧嵌套、expedited 宽限期，以及线程名中性化的盲测模式 | `readers`、`late_readers`、`late_delay_ms`、`hold_ms`、`first_cpu`、`cpu_stride`、`nest`、`expedited`、`blind` | `rcu_stall` |
 | [`dma_memory_corruption/`](./simulate-crash/dma_memory_corruption/) | `dma_memory_corruption_mod.ko` | 模拟 DMA 越界写，覆盖相邻页里对象的函数指针；可选再破坏该页的 `struct page`，在释放路径上崩溃 | `enable_dma_corruption`、`corrupt_page_struct`、`corruption_len`、`start_delay_ms` | 函数指针模式为指针破坏类；`struct page` 模式通常在页释放路径上崩溃 |
 
 几点约定：
 
-- **编译选项**：三个模块的 Makefile 都使用 `ccflags-y := -g`，按内核默认的 `-O2` 编译，**不再使用 `-O0` / `-Og`**（内核只支持 `-O2` / `-Os`）。需要在栈里单独出现的函数在源码中标了 `noinline`。`.ko` 不要 strip，分析时用 `--debug-symbols` 传入。
+- **编译选项**：四个模块的 Makefile 都使用 `ccflags-y := -g`，按内核默认的 `-O2` 编译，**不再使用 `-O0` / `-Og`**（内核只支持 `-O2` / `-Os`）。需要在栈里单独出现的函数在源码中标了 `noinline`。`.ko` 不要 strip，分析时用 `--debug-symbols` 传入。
 - **版本一致**：编译后用 `make vermagic` 确认 `.ko` 对应的内核版本和测试机一致（示例环境为 `5.14.0-362.24.1.el9_3.x86_64`）。
 - **基线变化**：改为 `-O2` 后，指令偏移、寄存器分配都和旧版本不同。`reports/` 里用旧 `.ko` 生成的报告不能直接与新版本对比，需要重新生成 vmcore。
 - **触发 panic**：soft lockup 需要 `kernel.softlockup_panic=1`，hard lockup 需要 `kernel.nmi_watchdog=1` 和 `kernel.hardlockup_panic=1`，RCU stall 需要 `kernel.panic_on_rcu_stall=1`，并且 kdump 正常工作。详见各目录 README。
@@ -488,6 +489,7 @@ vmcore-analysis-agent/            # 仓库根目录
 ├── simulate-crash/           # 崩溃复现场景（见“崩溃复现场景”一节）
 │   ├── soft_lockup/          # soft/hard lockup：busy / spinlock / softirq / irqoff
 │   ├── rcu_stall/            # RCU stall
+│   ├── rcu_stall_multi/      # RCU stall 多场景：多读者 / 旁观读者 / 嵌套 / expedited / 盲测
 │   └── dma_memory_corruption/  # DMA 越界写 / struct page 破坏
 ├── cases/                    # 案例记忆种子数据（目前只有 patterns.yaml；已审核案例 JSON 放在 cases/store/ 下）
 ├── reports/                  # 报告输出目录
