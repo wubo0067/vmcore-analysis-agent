@@ -568,7 +568,7 @@ bash tools/show_first_global_func.sh /usr/src/ofa_kernel-5.8/source/drivers/net/
 
 Issues and pull requests are welcome. This project is fully open source under the MIT License; include the corresponding license text in distributions.
 
-## Contact
+## 联系方式与反馈
 
-- Email: [wubo0067@hotmail.com](mailto:wubo0067@hotmail.com)
-- GitHub: [wubo0067](https://github.com/wubo0067)
+- 提交 Issue 或 PR：[GitHub Issues](https://github.com/wubo0067/vmcore-analysis-agent/issues) / [Pull Requests](https://github.com/wubo0067/vmcore-analysis-agent/pulls)
+- 反馈邮箱：[wubo0067@hotmail.com](mailto:wubo0067@hotmail.com)
